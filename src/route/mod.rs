@@ -89,6 +89,8 @@ pub struct RouteResult {
     pub topics: Vec<RouteTopic>,
     /// Whether the repository scan hit the `.rs` file limit.
     pub truncated_rs_files: bool,
+    /// One-line warnings for unreadable or non-UTF-8 entries skipped during a repo walk.
+    pub warnings: Vec<String>,
 }
 
 /// Route a task, files, and a repository to ordered guidelines and topics.
@@ -103,7 +105,7 @@ pub struct RouteResult {
 /// # Errors
 ///
 /// Returns a file error when a requested file cannot be read or when the
-/// repository path is missing, not a directory, or cannot be scanned.
+/// repository path is missing, not a directory, or cannot be opened.
 ///
 /// # Examples
 ///
@@ -129,15 +131,18 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
     }
 
     let mut truncated_rs_files = false;
+    let mut warnings = Vec::new();
     if let Some(repo) = &request.repo {
         let mut scan = RepoSignals {
             signals: Vec::new(),
             rs_files: 0,
             truncated: false,
+            warnings: Vec::new(),
         };
         scan_repo(repo, &mut scan)?;
         detected.extend(scan.signals);
         truncated_rs_files = scan.truncated;
+        warnings = scan.warnings;
     }
 
     apply_signals(
@@ -153,6 +158,7 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
         entries,
         topics,
         truncated_rs_files,
+        warnings,
     })
 }
 
@@ -216,21 +222,35 @@ fn scan_repo(root: &Path, state: &mut RepoSignals) -> Result<(), CliError> {
             root.display()
         )));
     }
-    walk_directory(root, state)
+    let read_dir = fs::read_dir(root).map_err(|error| directory_error(root, error))?;
+    walk_entries(root, read_dir, state);
+    Ok(())
 }
 
-/// Walk one repository directory in deterministic name order.
-fn walk_directory(dir: &Path, state: &mut RepoSignals) -> Result<(), CliError> {
-    let read_dir = fs::read_dir(dir).map_err(|error| directory_error(dir, error))?;
+/// Walk entries from one open repository directory in deterministic name order.
+fn walk_entries(dir: &Path, read_dir: fs::ReadDir, state: &mut RepoSignals) {
     let mut entries = Vec::new();
     for entry in read_dir {
-        entries.push(entry.map_err(|error| directory_error(dir, error))?);
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(error) => state
+                .warnings
+                .push(format!("skipped directory {}: {error}", dir.display())),
+        }
     }
     entries.sort_by_key(fs::DirEntry::file_name);
 
     for entry in entries {
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path).map_err(|error| file_error(&path, error))?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                state
+                    .warnings
+                    .push(format!("skipped {}: {error}", path.display()));
+                continue;
+            }
+        };
         let file_type = metadata.file_type();
         if file_type.is_symlink() {
             continue;
@@ -241,24 +261,34 @@ fn walk_directory(dir: &Path, state: &mut RepoSignals) -> Result<(), CliError> {
             if name == "target" || name.starts_with('.') {
                 continue;
             }
-            if name == "tests" {
-                state.signals.push(Signal::TestsDirectory);
+            match fs::read_dir(&path) {
+                Ok(child_dir) => {
+                    if name == "tests" {
+                        state.signals.push(Signal::TestsDirectory);
+                    }
+                    walk_entries(&path, child_dir, state);
+                }
+                Err(error) => {
+                    state
+                        .warnings
+                        .push(format!("skipped directory {}: {error}", path.display()));
+                }
             }
-            walk_directory(&path, state)?;
         } else if file_type.is_file() {
-            scan_file(&path, &name, metadata.len(), state)?;
+            scan_file(&path, &name, metadata.len(), state);
         }
     }
-    Ok(())
 }
 
 /// Scan one repository file when its name, type, and size qualify.
-fn scan_file(path: &Path, name: &str, size: u64, state: &mut RepoSignals) -> Result<(), CliError> {
+fn scan_file(path: &Path, name: &str, size: u64, state: &mut RepoSignals) {
     if name == "Cargo.toml" {
         if size > MAX_FILE_BYTES {
-            return Ok(());
+            return;
         }
-        let text = read_file(path)?;
+        let Some(text) = read_repo_file(path, &mut state.warnings) else {
+            return;
+        };
         let manifest = signals::parse_manifest(&text);
         state
             .signals
@@ -266,17 +296,29 @@ fn scan_file(path: &Path, name: &str, size: u64, state: &mut RepoSignals) -> Res
         state.signals.extend(manifest.signals);
     } else if path.extension().is_some_and(|extension| extension == "rs") {
         if size > MAX_FILE_BYTES {
-            return Ok(());
+            return;
         }
         if state.rs_files >= MAX_RS_FILES {
             state.truncated = true;
-            return Ok(());
+            return;
         }
-        let text = read_file(path)?;
+        let Some(text) = read_repo_file(path, &mut state.warnings) else {
+            return;
+        };
         state.rs_files += 1;
         state.signals.extend(signals::source_signals(&text));
     }
-    Ok(())
+}
+
+/// Read a repository file as UTF-8, recording a warning instead of failing.
+fn read_repo_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            warnings.push(format!("skipped {}: {error}", path.display()));
+            None
+        }
+    }
 }
 
 /// Return layout signals for a package manifest in `dir`.
@@ -306,12 +348,6 @@ fn is_regular_file(path: &Path) -> bool {
 /// Map an I/O failure on a directory to a path-naming error.
 fn directory_error(path: &Path, error: io::Error) -> CliError {
     let message = format!("cannot read directory {}: {error}", path.display());
-    CliError::file_io(message, error)
-}
-
-/// Map an I/O failure on a file to a path-naming error.
-fn file_error(path: &Path, error: io::Error) -> CliError {
-    let message = format!("cannot read {}: {error}", path.display());
     CliError::file_io(message, error)
 }
 
@@ -449,4 +485,6 @@ struct RepoSignals {
     rs_files: usize,
     /// Whether another `.rs` file was skipped after the cap.
     truncated: bool,
+    /// One-line warnings for entries skipped during the walk.
+    warnings: Vec<String>,
 }

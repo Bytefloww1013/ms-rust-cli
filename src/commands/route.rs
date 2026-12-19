@@ -18,6 +18,9 @@ pub fn run(args: &RouteArgs, corpus: &Corpus) -> Result<Output, CliError> {
     let mut request = RouteRequest::new(args.task.clone(), args.files.clone(), args.repo.clone());
     request.expand = args.expand;
     let result = route(corpus, &request)?;
+    for warning in &result.warnings {
+        write_stderr(&format!("msrust route: {warning}"));
+    }
     if result.truncated_rs_files {
         write_stderr(&format!(
             "msrust route: stopped scanning .rs files after {MAX_RS_FILES} files"

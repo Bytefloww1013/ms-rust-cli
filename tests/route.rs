@@ -770,6 +770,127 @@ fn missing_or_invalid_paths_exit_one_and_name_the_path() {
     assert_eq!(stdout(&not_dir), "");
     assert!(stderr(&not_dir).contains("not a directory"));
     assert!(stderr(&not_dir).contains(path_arg(&plain_file)));
+
+    let non_utf8 = dir.path.join("invalid.rs");
+    fs::write(&non_utf8, [0xff, 0xfe, b'\n']).expect("writes non-UTF-8 file");
+    let non_utf8_out = run(&["route", "--file", path_arg(&non_utf8)]);
+    assert_eq!(non_utf8_out.status.code(), Some(1));
+    assert_eq!(stdout(&non_utf8_out), "");
+    assert!(stderr(&non_utf8_out).contains(path_arg(&non_utf8)));
+}
+
+#[cfg(unix)]
+struct RestoreMode {
+    path: PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl RestoreMode {
+    fn lock(path: &Path, locked: u32, restore: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(path, fs::Permissions::from_mode(locked)).expect("updates mode");
+        Self {
+            path: path.to_path_buf(),
+            mode: restore,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_explicit_file_and_repo_root_exit_one_and_name_the_path() {
+    let dir = TestDir::new("unreadable-explicit");
+    let unreadable_file = dir.write("secret.rs", "unsafe { }\n");
+    let _file_guard = RestoreMode::lock(&unreadable_file, 0o000, 0o600);
+
+    let file_out = run(&["route", "--file", path_arg(&unreadable_file)]);
+    assert_eq!(file_out.status.code(), Some(1));
+    assert_eq!(stdout(&file_out), "");
+    assert!(
+        stderr(&file_out).contains(path_arg(&unreadable_file)),
+        "stderr: {}",
+        stderr(&file_out)
+    );
+
+    let unreadable_repo = dir.path.join("unreadable-repo");
+    fs::create_dir_all(&unreadable_repo).expect("creates repo dir");
+    let _repo_guard = RestoreMode::lock(&unreadable_repo, 0o000, 0o700);
+
+    let repo_out = run(&["route", "--repo", path_arg(&unreadable_repo)]);
+    assert_eq!(repo_out.status.code(), Some(1));
+    assert_eq!(stdout(&repo_out), "");
+    assert!(
+        stderr(&repo_out).contains(path_arg(&unreadable_repo)),
+        "stderr: {}",
+        stderr(&repo_out)
+    );
+}
+
+#[test]
+fn repo_walk_skips_non_utf8_file_with_warning_and_continues() {
+    let dir = TestDir::new("non-utf8-repo");
+    dir.write("src/ok.rs", "unsafe { }\n");
+    let bad = dir.path.join("src/bad.rs");
+    fs::write(&bad, [0xff, 0xfe, b'\n']).expect("writes non-UTF-8 file");
+
+    let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 1, "expected one warning line, got:\n{warn}");
+    assert!(lines[0].contains(path_arg(&bad)), "warning: {}", lines[0]);
+
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert!(ids(selected(&doc)).contains(&"M-UNSAFE"));
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_walk_skips_unreadable_entries_with_warnings_and_continues() {
+    let dir = TestDir::new("unreadable-repo-walk");
+    dir.write("src/ok.rs", "unsafe { }\n");
+    let bad_rs = dir.write("src/secret.rs", "panic!(\"hidden\");\n");
+    let bad_manifest = dir.write("Cargo.toml", "[package]\nname = \"hidden\"\n");
+    let bad_dir = dir.path.join("locked");
+    fs::create_dir_all(&bad_dir).expect("creates locked subdir");
+
+    let _rs_guard = RestoreMode::lock(&bad_rs, 0o000, 0o600);
+    let _manifest_guard = RestoreMode::lock(&bad_manifest, 0o000, 0o600);
+    let _dir_guard = RestoreMode::lock(&bad_dir, 0o000, 0o700);
+
+    let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 3, "expected 3 warning lines, got:\n{warn}");
+    for path in [&bad_rs, &bad_manifest, &bad_dir] {
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains(path_arg(path)))
+                .count(),
+            1,
+            "expected one warning for {}, got:\n{warn}",
+            path.display()
+        );
+    }
+
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert!(ids(selected(&doc)).contains(&"M-UNSAFE"));
+    assert!(!ids(selected(&doc)).contains(&"M-PANIC-IS-STOP"));
 }
 
 #[test]

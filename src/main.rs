@@ -1,3 +1,8 @@
+use ms_rust_cli::corpus::corpus;
+
 fn main() {
-    println!("ms-rust-cli");
+    let parsed = corpus();
+    let sections = parsed.sections().len();
+    let guidelines = parsed.guidelines().count();
+    println!("{sections} sections, {guidelines} guidelines");
 }

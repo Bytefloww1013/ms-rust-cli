@@ -18,6 +18,7 @@
     "LICENSE",
     "README.md",
     "docs",
+    "guidelines",
     "project_structure.json",
     "rust-toolchain.toml",
     "schemas",

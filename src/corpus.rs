@@ -24,7 +24,8 @@ pub fn corpus() -> &'static Corpus {
 
 /// Canonical identifier for a guideline, such as `M-APP-ERROR`.
 ///
-/// Values always match `M-[A-Z0-9-]+`. Construct one with `GuidelineId::parse`.
+/// Values always match `M-[A-Z0-9]+(-[A-Z0-9]+)*`. Construct one with
+/// [`GuidelineId::parse`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct GuidelineId(String);
@@ -32,7 +33,7 @@ pub struct GuidelineId(String);
 impl GuidelineId {
     /// Parse an id, normalizing case and adding the `M-` prefix when missing.
     ///
-    /// Returns `None` unless the normalized id matches `M-[A-Z0-9-]+`.
+    /// Returns `None` unless the normalized id matches `M-[A-Z0-9]+(-[A-Z0-9]+)*`.
     /// Input such as `m-app-error` or `app-error` becomes `M-APP-ERROR`.
     ///
     /// # Examples
@@ -218,6 +219,7 @@ impl Corpus {
 struct Fence {
     marker: char,
     length: usize,
+    blockquote_depth: usize,
 }
 
 /// Tracks an open Markdown code fence across lines.
@@ -230,13 +232,18 @@ impl FenceState {
     /// Update the fence state for `line`.
     ///
     /// Returns `true` when the line starts or closes a fence or belongs to
-    /// the fenced block.
+    /// the fenced block. Leaving the blockquote that contains an open fence
+    /// closes that fence, and the line is then handled as unfenced.
     fn is_fenced(&mut self, line: &str) -> bool {
         if let Some(open) = self.open {
-            if closes_fence(&open, line) {
+            if blockquote_depth(line) < open.blockquote_depth {
                 self.open = None;
+            } else {
+                if closes_fence(&open, line) {
+                    self.open = None;
+                }
+                return true;
             }
-            return true;
         }
         if let Some(open) = opening_fence(line) {
             self.open = Some(open);
@@ -246,14 +253,41 @@ impl FenceState {
     }
 }
 
+/// Strip blockquote `>` markers from `line`.
+///
+/// Allows 0 to 3 leading ASCII spaces before each marker and before the
+/// remaining text. Returns the blockquote nesting depth and remaining text,
+/// or `None` when 4 or more spaces indent a marker or the remaining text.
+fn blockquote_prefix(line: &str) -> (usize, Option<&str>) {
+    let mut rest = line;
+    let mut depth = 0;
+    loop {
+        let indent = rest.bytes().take_while(|&byte| byte == b' ').count();
+        if indent > 3 {
+            return (depth, None);
+        }
+        let after = &rest[indent..];
+        if let Some(content) = after.strip_prefix('>') {
+            depth += 1;
+            rest = content;
+        } else {
+            return (depth, Some(after));
+        }
+    }
+}
+
+/// Return the blockquote nesting depth of `line`.
+fn blockquote_depth(line: &str) -> usize {
+    blockquote_prefix(line).0
+}
+
 /// Parse a Markdown code fence delimiter, including one inside a blockquote.
 ///
-/// Returns the marker character, marker length, and text after the marker.
-fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
-    let mut rest = line.trim();
-    while let Some(after) = rest.strip_prefix('>') {
-        rest = after.trim_start();
-    }
+/// Returns the marker character, marker length, text after the marker, and
+/// blockquote nesting depth.
+fn fence_marker(line: &str) -> Option<(char, usize, &str, usize)> {
+    let (depth, rest) = blockquote_prefix(line);
+    let rest = rest?;
     let marker = rest.chars().next()?;
     if marker != '`' && marker != '~' {
         return None;
@@ -262,26 +296,31 @@ fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
     if length < 3 {
         return None;
     }
-    Some((marker, length, &rest[length..]))
+    Some((marker, length, &rest[length..], depth))
 }
 
 /// Parse a Markdown opening code fence delimiter.
 fn opening_fence(line: &str) -> Option<Fence> {
-    let (marker, length, info) = fence_marker(line)?;
+    let (marker, length, info, blockquote_depth) = fence_marker(line)?;
     if marker == '`' && info.contains('`') {
         return None;
     }
-    Some(Fence { marker, length })
+    Some(Fence {
+        marker,
+        length,
+        blockquote_depth,
+    })
 }
 
 /// Return true when `line` closes the open fence.
 fn closes_fence(open: &Fence, line: &str) -> bool {
     matches!(
         fence_marker(line),
-        Some((marker, length, trailing))
+        Some((marker, length, trailing, depth))
             if marker == open.marker
                 && length >= open.length
                 && trailing.trim().is_empty()
+                && depth == open.blockquote_depth
     )
 }
 
@@ -289,7 +328,7 @@ fn closes_fence(open: &Fence, line: &str) -> bool {
 ///
 /// A separator is followed by a level-1 heading or ends the text.
 fn is_separator(lines: &[&str], index: usize) -> bool {
-    if lines[index].trim() != "---" {
+    if lines[index] != "---" {
         return false;
     }
     match lines[index + 1..]
@@ -395,10 +434,12 @@ fn is_anchor(anchor: &str) -> bool {
     let Some(rest) = anchor.strip_prefix("M-") else {
         return false;
     };
-    !rest.is_empty()
-        && rest
-            .chars()
-            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '-')
+    rest.split('-').all(|part| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
+    })
 }
 
 /// Parse one guideline record from its heading identity and content lines.

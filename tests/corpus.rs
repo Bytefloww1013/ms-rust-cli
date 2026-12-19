@@ -215,9 +215,18 @@ fn guideline_id_parse_validates_and_normalizes() {
             .as_str(),
         "M-APP-ERROR"
     );
+    assert_eq!(
+        GuidelineId::parse("M-APP-ERROR")
+            .expect("prefixed id")
+            .as_str(),
+        "M-APP-ERROR"
+    );
     assert!(GuidelineId::parse("").is_none());
     assert!(GuidelineId::parse("M-").is_none());
     assert!(GuidelineId::parse("foo bar").is_none());
+    assert!(GuidelineId::parse("-").is_none());
+    assert!(GuidelineId::parse("M---").is_none());
+    assert!(GuidelineId::parse("M--FOO-").is_none());
 }
 
 #[test]
@@ -235,7 +244,24 @@ fn sections_keep_upstream_order_and_keep_empty_sections() {
         .iter()
         .map(|section| section.title.as_str())
         .collect();
-    assert_eq!(titles, raw_section_titles(GUIDELINES_TEXT));
+    let expected = vec![
+        "AI Guidelines",
+        "Application Guidelines",
+        "Correctness Guidelines",
+        "Documentation",
+        "FFI Guidelines",
+        "Library Guidelines",
+        "Macros Guidelines",
+        "Performance Guidelines",
+        "Project Guidelines",
+        "Safety",
+        "Universal Guidelines",
+        "Libraries / Building Guidelines",
+        "Libraries / Interoperability Guidelines",
+        "Libraries / Resilience Guidelines",
+        "Libraries / UX Guidelines",
+    ];
+    assert_eq!(titles, expected);
 
     for empty_title in ["Library Guidelines", "Safety"] {
         let section = parsed
@@ -379,6 +405,236 @@ fn parser_does_not_open_fence_on_backtick_info_string() {
 }
 
 #[test]
+fn parser_handles_tilde_fences() {
+    let text = "\
+# Doc
+
+---
+
+# Test Section
+
+## Rule (M-FIRST) { #M-FIRST }
+
+<why>reason</why>
+
+~~~rust~extra
+# not a heading
+## Fake (M-FAKE) { #M-FAKE }
+~~~
+
+After.
+";
+    let parsed = Corpus::parse(text);
+    assert_eq!(parsed.sections().len(), 1);
+    let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids, vec!["M-FIRST"]);
+    assert!(parsed.guideline("M-FAKE").is_none());
+    let rule = parsed.guideline("M-FIRST").expect("rule exists");
+    assert!(rule.body.contains("~~~rust~extra"));
+    assert!(rule.body.contains("# not a heading"));
+    assert!(rule.body.contains("After."));
+}
+
+#[test]
+fn parser_handles_blockquote_fences() {
+    let text = "\
+# Doc
+
+---
+
+# First Section
+
+## First rule (M-FIRST) { #M-FIRST }
+
+<why>first reason</why>
+
+> ```rust
+> let value = 1;
+>```
+
+Body after.
+";
+    let parsed = Corpus::parse(text);
+    assert_eq!(parsed.sections().len(), 1);
+    let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids, vec!["M-FIRST"]);
+    let rule = parsed.guideline("M-FIRST").expect("rule exists");
+    assert!(rule.body.contains("> ```rust"));
+    assert!(rule.body.contains("> let value = 1;"));
+    assert!(rule.body.contains("Body after."));
+}
+
+#[test]
+fn unclosed_blockquote_fence_ends_with_blockquote() {
+    let text = "\
+# Doc
+
+---
+
+# First Section
+
+## First rule (M-FIRST) { #M-FIRST }
+
+<why>first reason</why>
+
+> ```rust
+> let value = 1;
+
+# Second Section
+
+## Second rule (M-SECOND) { #M-SECOND }
+
+<why>second reason</why>
+
+Second body.
+";
+    let parsed = Corpus::parse(text);
+    let titles: Vec<&str> = parsed
+        .sections()
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["First Section", "Second Section"]);
+    let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids, vec!["M-FIRST", "M-SECOND"]);
+}
+
+#[test]
+fn blockquote_fence_line_inside_top_level_fence_does_not_close_it() {
+    let text = "\
+# Doc
+
+---
+
+# Test Section
+
+## Rule (M-FIRST) { #M-FIRST }
+
+<why>reason</why>
+
+```markdown
+> ```
+# still fenced
+## Fake (M-FAKE) { #M-FAKE }
+```
+
+After.
+";
+    let parsed = Corpus::parse(text);
+    assert_eq!(parsed.sections().len(), 1);
+    let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids, vec!["M-FIRST"]);
+    assert!(parsed.guideline("M-FAKE").is_none());
+    let rule = parsed.guideline("M-FIRST").expect("rule exists");
+    assert!(rule.body.contains("> ```"));
+    assert!(rule.body.contains("# still fenced"));
+    assert!(rule.body.contains("After."));
+}
+
+#[test]
+fn indented_four_space_fence_is_not_a_fence() {
+    let text = "\
+# Doc
+
+---
+
+# First Section
+
+## First rule (M-FIRST) { #M-FIRST }
+
+<why>first reason</why>
+
+    ```rust
+    let value = 1;
+
+# Second Section
+
+## Second rule (M-SECOND) { #M-SECOND }
+
+<why>second reason</why>
+
+Second body.
+";
+    let parsed = Corpus::parse(text);
+    let titles: Vec<&str> = parsed
+        .sections()
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["First Section", "Second Section"]);
+    let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids, vec!["M-FIRST", "M-SECOND"]);
+    let first = parsed.guideline("M-FIRST").expect("first rule exists");
+    assert!(first.body.contains("    ```rust"));
+}
+
+#[test]
+fn four_backtick_fence_contains_three_backtick_lines() {
+    let text = "\
+# Doc
+
+---
+
+# Test Section
+
+## Rule (M-FIRST) { #M-FIRST }
+
+<why>reason</why>
+
+````markdown
+```rust
+let value = 1;
+```
+# still fenced
+## Fake (M-FAKE) { #M-FAKE }
+```not-a-close
+````
+
+After.
+";
+    let parsed = Corpus::parse(text);
+    assert_eq!(parsed.sections().len(), 1);
+    let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids, vec!["M-FIRST"]);
+    assert!(parsed.guideline("M-FAKE").is_none());
+    let rule = parsed.guideline("M-FIRST").expect("rule exists");
+    assert!(rule.body.contains("```rust"));
+    assert!(rule.body.contains("# still fenced"));
+    assert!(rule.body.contains("```not-a-close"));
+    assert!(rule.body.contains("After."));
+}
+
+#[test]
+fn indented_dash_line_before_heading_stays_in_body() {
+    let text = "\
+# Doc
+
+---
+
+# First Section
+
+## First rule (M-FIRST) { #M-FIRST }
+
+<why>first reason</why>
+
+Body.
+
+    ---
+
+# Second Section
+";
+    let parsed = Corpus::parse(text);
+    let titles: Vec<&str> = parsed
+        .sections()
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["First Section", "Second Section"]);
+    let first = parsed.guideline("M-FIRST").expect("first rule exists");
+    assert!(first.body.contains("Body.\n\n    ---"));
+}
+
+#[test]
 fn parser_reads_optional_version_tag() {
     let versioned = "---\n\n# Test Section\n\n\
         ## First rule (M-FIRST) { #M-FIRST }\n\n<why>first reason</why>\n\n\
@@ -395,53 +651,4 @@ fn parser_reads_optional_version_tag() {
     let rule = parsed.guideline("M-PLAIN").expect("plain rule exists");
     assert!(rule.version.is_none());
     assert_eq!(rule.body, "Plain body.");
-}
-
-fn raw_section_titles(text: &str) -> Vec<String> {
-    let mut titles = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
-    let mut skipped_doc_title = false;
-    for line in text.lines() {
-        if let Some((marker, length)) = fence {
-            if let Some((closing_marker, closing_length, trailing)) = raw_fence_marker(line)
-                && closing_marker == marker
-                && closing_length >= length
-                && trailing.trim().is_empty()
-            {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some((marker, length, info)) = raw_fence_marker(line)
-            && (marker == '~' || !info.contains('`'))
-        {
-            fence = Some((marker, length));
-            continue;
-        }
-        if let Some(title) = line.strip_prefix("# ") {
-            if skipped_doc_title {
-                titles.push(title.trim().to_owned());
-            } else {
-                skipped_doc_title = true;
-            }
-        }
-    }
-    titles
-}
-
-/// Parse a code fence marker, stripping leading `>` blockquote markers.
-fn raw_fence_marker(line: &str) -> Option<(char, usize, &str)> {
-    let mut rest = line.trim();
-    while let Some(after) = rest.strip_prefix('>') {
-        rest = after.trim_start();
-    }
-    let marker = rest.chars().next()?;
-    if marker != '`' && marker != '~' {
-        return None;
-    }
-    let length = rest.chars().take_while(|&ch| ch == marker).count();
-    if length < 3 {
-        return None;
-    }
-    Some((marker, length, &rest[length..]))
 }

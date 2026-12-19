@@ -4,4 +4,8 @@
 //! parses it into section and guideline records. Commands read the embedded
 //! corpus without network access or external files.
 
+pub mod cli;
+pub mod commands;
 pub mod corpus;
+pub mod error;
+pub mod output;

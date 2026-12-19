@@ -1,0 +1,57 @@
+//! Command-line definitions for `msrust`.
+
+use clap::{Args, ColorChoice, Parser, Subcommand};
+
+/// Query Microsoft's Pragmatic Rust Guidelines from the command line.
+#[derive(Debug, Parser)]
+#[command(
+    name = "msrust",
+    version,
+    about = "Print Microsoft Pragmatic Rust Guidelines as Markdown or JSON.",
+    after_help = "Example:\n  msrust show M-APP-ERROR",
+    arg_required_else_help = true,
+    subcommand_required = true,
+    color = ColorChoice::Never
+)]
+pub struct Cli {
+    /// Print one JSON document instead of Markdown text.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Subcommands exposed by `msrust`.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List every section with its slug, title, and guideline count.
+    #[command(after_help = "Example:\n  msrust topics --json")]
+    Topics(TopicsArgs),
+    /// List guidelines with their id, title, and why text.
+    #[command(after_help = "Example:\n  msrust list --topic universal")]
+    List(ListArgs),
+    /// Print the full Markdown of guidelines or sections.
+    #[command(after_help = "Example:\n  msrust show M-APP-ERROR")]
+    Show(ShowArgs),
+}
+
+/// Arguments for the `topics` command.
+#[derive(Debug, Args)]
+pub struct TopicsArgs;
+
+/// Arguments for the `list` command.
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Limit the list to one section slug, such as universal.
+    #[arg(long, value_name = "SLUG")]
+    pub topic: Option<String>,
+}
+
+/// Arguments for the `show` command.
+#[derive(Debug, Args)]
+pub struct ShowArgs {
+    /// Guideline id or topic slug to print. Repeat the argument for more items.
+    #[arg(value_name = "ID|TOPIC", required = true)]
+    pub targets: Vec<String>,
+}

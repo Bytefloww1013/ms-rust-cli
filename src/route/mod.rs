@@ -20,6 +20,9 @@ const TASK_HITS: usize = 5;
 
 /// Minimum score fraction of the top task hit required to keep a hit.
 ///
+/// Guideline ids that the task names are exempt and do not count as the top
+/// hit, so the fraction applies only among the other hits.
+///
 /// Chosen from the ten-task check: `0.4` keeps related multi-hit groups such
 /// as `M-LOG-OVERHEAD` (0.49) and `M-LOG-NOT-PRINT` (0.42) for `"add logging
 /// to the http client"` and `M-PANIC-ON-BUG` (0.56) for `"managing errors in

@@ -11,8 +11,8 @@ const BLOCK_COMMANDS: &[&str] = &[
     "agents", "info", "list", "route", "search", "show", "topics",
 ];
 
-/// Temporary allowlist for subcommands added by issues 3 (`search`) and 4 (`route`).
-const PENDING_BLOCK_COMMANDS: &[&str] = &["route", "search"];
+/// Temporary allowlist for the `route` subcommand added by issue 4.
+const PENDING_BLOCK_COMMANDS: &[&str] = &["route"];
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_msrust"))

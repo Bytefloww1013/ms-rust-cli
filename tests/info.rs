@@ -86,6 +86,15 @@ fn info_license_and_json_are_mutually_exclusive() {
 }
 
 #[test]
+fn json_before_info_license_is_a_usage_error() {
+    let output = run(&["--json", "info", "--license"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stdout(&output), "");
+    let error = stderr(&output);
+    assert!(error.contains("cannot be used with"), "stderr: {error}");
+}
+
+#[test]
 fn info_help_gives_an_example_without_color() {
     let output = run(&["info", "--help"]);
     assert_eq!(output.status.code(), Some(0));

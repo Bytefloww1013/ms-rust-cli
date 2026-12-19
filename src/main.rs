@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use ms_rust_cli::cli::{Cli, Command};
 use ms_rust_cli::commands::agents;
 use ms_rust_cli::commands::info;
@@ -14,6 +14,12 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return clap_exit(&error),
     };
+    if json && matches!(&command, Command::Info(args) if args.license) {
+        return clap_exit(&Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "the argument '--license' cannot be used with '--json'",
+        ));
+    }
 
     let result = match &command {
         Command::Topics(args) => topics::run(args, corpus()),

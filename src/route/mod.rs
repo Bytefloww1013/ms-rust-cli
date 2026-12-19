@@ -356,8 +356,8 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
 /// Add reasons for ranked task search hits that clear the relevance floor.
 ///
 /// A guideline id that the task names is always kept. The top score is taken
-/// over every hit, named ones included, so a named id never lets weak
-/// unrelated hits through.
+/// over every hit, named ones included, so a named id never lowers the
+/// floor for the other hits.
 fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, Vec<String>>) {
     let query = filter_task_text(corpus, task);
     if query.is_empty() {

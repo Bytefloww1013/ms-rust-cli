@@ -878,6 +878,29 @@ fn task_naming_an_id_does_not_lower_the_floor_for_other_hits() {
 }
 
 #[test]
+fn task_naming_ids_selects_exactly_those_ids() {
+    let cases: [(&str, &[&str]); 3] = [
+        ("target-cpu", &["M-TARGET-CPU"]),
+        (
+            "follow M-SERVICES-CLONE for the http client service",
+            &["M-SERVICES-CLONE"],
+        ),
+        (
+            "fix violations of M-REGULAR-FN and M-ISOLATE-DLL-STATE",
+            &["M-REGULAR-FN", "M-ISOLATE-DLL-STATE"],
+        ),
+    ];
+    for (task, expected) in cases {
+        let doc = json_doc(&run(&["route", "--task", task, "--json"]));
+        let mut selected_ids = ids(selected(&doc));
+        selected_ids.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(selected_ids, expected, "task: {task}");
+    }
+}
+
+#[test]
 fn task_matching_baseline_or_topic_guideline_keeps_entry_in_selected() {
     let doc = json_doc(&run(&["route", "--task", "magic values", "--json"]));
     assert_baseline(&doc);

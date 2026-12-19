@@ -1,5 +1,7 @@
 //! Command handlers for `msrust`.
 
+pub mod agents;
+pub mod info;
 pub mod list;
 pub mod show;
 pub mod topics;

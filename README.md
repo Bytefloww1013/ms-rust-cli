@@ -116,7 +116,7 @@ The data commands use these object fields:
 - `list`: an array of `{"id": string, "title": string, "section": string, "why": string}`.
 - `show`: an array of `{"id": string, "title": string, "section": string, "why": string, "version": string | null, "body": string}`.
 - `info`: an object `{"version": string, "guidelines_sha256": string, "guidelines_date": string}`.
-- `route`: an object `{"selected": [...], "topics": [{"slug": string, "title": string, "count": integer, "reasons": [string]}], "baseline": [...]}`.
+- `route`: an object `{"selected": [{"id": string, "title": string, "why": string, "section": string, "reasons": [string]}], "topics": [{"slug": string, "title": string, "count": integer, "reasons": [string]}], "baseline": [{"id": string, "title": string, "why": string, "section": string}]}`.
 
 `search` also accepts `--json` and prints one JSON document.
 

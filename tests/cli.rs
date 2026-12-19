@@ -1,4 +1,5 @@
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
@@ -353,6 +354,41 @@ fn no_subcommand_prints_help_and_exits_two() {
         "stderr: {error}"
     );
     assert!(error.contains("Example:\n  msrust show M-APP-ERROR"));
+}
+
+#[test]
+fn closed_stdout_pipe_exits_successfully() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_msrust"))
+        .args([
+            "show",
+            "universal",
+            "performance",
+            "libraries-ux",
+            "libraries-resilience",
+            "libraries-interoperability",
+            "macros",
+            "correctness",
+            "project",
+            "ai",
+            "documentation",
+            "application",
+            "ffi",
+            "libraries-building",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn msrust binary");
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("reads first line");
+    assert!(line.starts_with("## "), "first line: {line}");
+    drop(reader);
+
+    let output = child.wait_with_output().expect("waits for msrust binary");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), "");
 }
 
 #[test]

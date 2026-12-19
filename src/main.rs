@@ -1,9 +1,11 @@
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
 use ms_rust_cli::cli::{Cli, Command};
 use ms_rust_cli::commands::{list, show, topics};
 use ms_rust_cli::corpus::corpus;
+use ms_rust_cli::error::CliError;
 
 fn main() -> ExitCode {
     let Cli { json, command } = match Cli::try_parse() {
@@ -11,22 +13,38 @@ fn main() -> ExitCode {
         Err(error) => return clap_exit(&error),
     };
 
-    let result = match command {
-        Command::Topics(args) => topics::run(&args, corpus()),
-        Command::List(args) => list::run(&args, corpus()),
-        Command::Show(args) => show::run(&args, corpus()),
+    let result = match &command {
+        Command::Topics(args) => topics::run(args, corpus()),
+        Command::List(args) => list::run(args, corpus()),
+        Command::Show(args) => show::run(args, corpus()),
     };
 
     match result.and_then(|output| output.render(json)) {
-        Ok(rendered) => {
-            println!("{rendered}");
-            ExitCode::SUCCESS
-        }
+        Ok(rendered) => write_output(&rendered),
+        Err(error) => report_error(&error),
+    }
+}
+
+fn write_output(rendered: &str) -> ExitCode {
+    match write_stdout(rendered) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
-            ExitCode::from(error.exit_code())
+            eprintln!("failed to write output: {error}");
+            ExitCode::from(1)
         }
     }
+}
+
+fn write_stdout(rendered: &str) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{rendered}")?;
+    stdout.flush()
+}
+
+fn report_error(error: &CliError) -> ExitCode {
+    eprintln!("{error}");
+    ExitCode::from(error.exit_code())
 }
 
 fn clap_exit(error: &clap::Error) -> ExitCode {

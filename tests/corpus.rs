@@ -227,6 +227,7 @@ fn guideline_id_parse_validates_and_normalizes() {
     assert!(GuidelineId::parse("-").is_none());
     assert!(GuidelineId::parse("M---").is_none());
     assert!(GuidelineId::parse("M--FOO-").is_none());
+    assert!(GuidelineId::parse("M-FOO--BAR").is_none());
 }
 
 #[test]
@@ -423,11 +424,24 @@ fn parser_handles_tilde_fences() {
 ~~~
 
 After.
+
+# Second Section
+
+## Real (M-SECOND) { #M-SECOND }
+
+<why>second reason</why>
+
+Second body.
 ";
     let parsed = Corpus::parse(text);
-    assert_eq!(parsed.sections().len(), 1);
+    let titles: Vec<&str> = parsed
+        .sections()
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["Test Section", "Second Section"]);
     let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
-    assert_eq!(ids, vec!["M-FIRST"]);
+    assert_eq!(ids, vec!["M-FIRST", "M-SECOND"]);
     assert!(parsed.guideline("M-FAKE").is_none());
     let rule = parsed.guideline("M-FIRST").expect("rule exists");
     assert!(rule.body.contains("~~~rust~extra"));
@@ -437,6 +451,9 @@ After.
 
 #[test]
 fn parser_handles_blockquote_fences() {
+    // Guards the `>``` ` shape from `guidelines/all.txt:1080`: `Corpus::parse`
+    // cannot distinguish a closed blockquote fence from one closed when the
+    // blockquote ends.
     let text = "\
 # Doc
 
@@ -462,6 +479,46 @@ Body after.
     assert!(rule.body.contains("> ```rust"));
     assert!(rule.body.contains("> let value = 1;"));
     assert!(rule.body.contains("Body after."));
+}
+
+#[test]
+fn blockquote_prefix_consumes_optional_space_after_marker() {
+    let text = "\
+# Doc
+
+---
+
+# First Section
+
+## First rule (M-FIRST) { #M-FIRST }
+
+<why>first reason</why>
+
+>    > ```rust
+>    > let value = 1;
+>    > ```
+
+# Second Section
+
+## Second rule (M-SECOND) { #M-SECOND }
+
+<why>second reason</why>
+
+Second body.
+";
+    let parsed = Corpus::parse(text);
+    let titles: Vec<&str> = parsed
+        .sections()
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["First Section", "Second Section"]);
+    let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids, vec!["M-FIRST", "M-SECOND"]);
+    let first = parsed.guideline("M-FIRST").expect("first rule exists");
+    assert!(first.body.contains(">    > ```rust"));
+    assert!(first.body.contains(">    > let value = 1;"));
+    assert!(first.body.contains(">    > ```"));
 }
 
 #[test]
@@ -519,11 +576,24 @@ fn blockquote_fence_line_inside_top_level_fence_does_not_close_it() {
 ```
 
 After.
+
+# Second Section
+
+## Real (M-SECOND) { #M-SECOND }
+
+<why>second reason</why>
+
+Second body.
 ";
     let parsed = Corpus::parse(text);
-    assert_eq!(parsed.sections().len(), 1);
+    let titles: Vec<&str> = parsed
+        .sections()
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["Test Section", "Second Section"]);
     let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
-    assert_eq!(ids, vec!["M-FIRST"]);
+    assert_eq!(ids, vec!["M-FIRST", "M-SECOND"]);
     assert!(parsed.guideline("M-FAKE").is_none());
     let rule = parsed.guideline("M-FIRST").expect("rule exists");
     assert!(rule.body.contains("> ```"));
@@ -569,6 +639,48 @@ Second body.
 }
 
 #[test]
+fn indented_three_space_fence_is_a_fence() {
+    let text = "\
+# Doc
+
+---
+
+# First Section
+
+## First rule (M-FIRST) { #M-FIRST }
+
+<why>first reason</why>
+
+   ```rust
+# not a heading
+## Fake (M-FAKE) { #M-FAKE }
+   ```
+
+# Second Section
+
+## Second rule (M-SECOND) { #M-SECOND }
+
+<why>second reason</why>
+
+Second body.
+";
+    let parsed = Corpus::parse(text);
+    let titles: Vec<&str> = parsed
+        .sections()
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["First Section", "Second Section"]);
+    let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids, vec!["M-FIRST", "M-SECOND"]);
+    assert!(parsed.guideline("M-FAKE").is_none());
+    let first = parsed.guideline("M-FIRST").expect("first rule exists");
+    assert!(first.body.contains("   ```rust"));
+    assert!(first.body.contains("# not a heading"));
+    assert!(first.body.contains("   ```"));
+}
+
+#[test]
 fn four_backtick_fence_contains_three_backtick_lines() {
     let text = "\
 # Doc
@@ -591,11 +703,24 @@ let value = 1;
 ````
 
 After.
+
+# Second Section
+
+## Real (M-SECOND) { #M-SECOND }
+
+<why>second reason</why>
+
+Second body.
 ";
     let parsed = Corpus::parse(text);
-    assert_eq!(parsed.sections().len(), 1);
+    let titles: Vec<&str> = parsed
+        .sections()
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["Test Section", "Second Section"]);
     let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
-    assert_eq!(ids, vec!["M-FIRST"]);
+    assert_eq!(ids, vec!["M-FIRST", "M-SECOND"]);
     assert!(parsed.guideline("M-FAKE").is_none());
     let rule = parsed.guideline("M-FIRST").expect("rule exists");
     assert!(rule.body.contains("```rust"));

@@ -236,10 +236,11 @@ impl FenceState {
     /// closes that fence, and the line is then handled as unfenced.
     fn is_fenced(&mut self, line: &str) -> bool {
         if let Some(open) = self.open {
-            if blockquote_depth(line) < open.blockquote_depth {
+            let (depth, rest) = blockquote_prefix(line);
+            if depth < open.blockquote_depth {
                 self.open = None;
             } else {
-                if closes_fence(&open, line) {
+                if closes_fence(&open, (depth, rest)) {
                     self.open = None;
                 }
                 return true;
@@ -256,8 +257,9 @@ impl FenceState {
 /// Strip blockquote `>` markers from `line`.
 ///
 /// Allows 0 to 3 leading ASCII spaces before each marker and before the
-/// remaining text. Returns the blockquote nesting depth and remaining text,
-/// or `None` when 4 or more spaces indent a marker or the remaining text.
+/// remaining text, and consumes one optional ASCII space after each `>`.
+/// Returns the blockquote nesting depth and remaining text, or `None` when
+/// 4 or more spaces indent a marker or the remaining text.
 fn blockquote_prefix(line: &str) -> (usize, Option<&str>) {
     let mut rest = line;
     let mut depth = 0;
@@ -269,24 +271,18 @@ fn blockquote_prefix(line: &str) -> (usize, Option<&str>) {
         let after = &rest[indent..];
         if let Some(content) = after.strip_prefix('>') {
             depth += 1;
-            rest = content;
+            rest = content.strip_prefix(' ').unwrap_or(content);
         } else {
             return (depth, Some(after));
         }
     }
 }
 
-/// Return the blockquote nesting depth of `line`.
-fn blockquote_depth(line: &str) -> usize {
-    blockquote_prefix(line).0
-}
-
-/// Parse a Markdown code fence delimiter, including one inside a blockquote.
+/// Parse a Markdown code fence delimiter from a blockquote prefix.
 ///
 /// Returns the marker character, marker length, text after the marker, and
 /// blockquote nesting depth.
-fn fence_marker(line: &str) -> Option<(char, usize, &str, usize)> {
-    let (depth, rest) = blockquote_prefix(line);
+fn fence_marker((depth, rest): (usize, Option<&str>)) -> Option<(char, usize, &str, usize)> {
     let rest = rest?;
     let marker = rest.chars().next()?;
     if marker != '`' && marker != '~' {
@@ -301,7 +297,7 @@ fn fence_marker(line: &str) -> Option<(char, usize, &str, usize)> {
 
 /// Parse a Markdown opening code fence delimiter.
 fn opening_fence(line: &str) -> Option<Fence> {
-    let (marker, length, info, blockquote_depth) = fence_marker(line)?;
+    let (marker, length, info, blockquote_depth) = fence_marker(blockquote_prefix(line))?;
     if marker == '`' && info.contains('`') {
         return None;
     }
@@ -312,10 +308,10 @@ fn opening_fence(line: &str) -> Option<Fence> {
     })
 }
 
-/// Return true when `line` closes the open fence.
-fn closes_fence(open: &Fence, line: &str) -> bool {
+/// Return true when the blockquote prefix closes the open fence.
+fn closes_fence(open: &Fence, prefix: (usize, Option<&str>)) -> bool {
     matches!(
-        fence_marker(line),
+        fence_marker(prefix),
         Some((marker, length, trailing, depth))
             if marker == open.marker
                 && length >= open.length

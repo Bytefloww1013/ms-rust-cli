@@ -72,7 +72,7 @@ pub(crate) fn parse_manifest(text: &str) -> Manifest {
         };
         let key = key.trim();
         let value = value.trim().trim_matches('"').trim_matches('\'');
-        if key == "proc-macro" && value == "true" {
+        if section == "lib" && key == "proc-macro" && value == "true" {
             push_unique(&mut manifest.signals, Signal::ProcMacro);
         }
         if section == "package" && key == "name" && value.ends_with("-sys") {
@@ -322,5 +322,20 @@ path = \"src/main.rs\"
                 .signals
                 .contains(&Signal::ProcMacro)
         );
+    }
+
+    #[test]
+    fn ignores_proc_macro_outside_lib_section() {
+        let manifest = parse_manifest(
+            "\
+[package]
+name = \"not-a-macro\"
+
+[package.metadata]
+proc-macro = true
+",
+        );
+        assert!(!manifest.has_lib_table);
+        assert!(!manifest.signals.contains(&Signal::ProcMacro));
     }
 }

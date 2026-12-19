@@ -45,6 +45,17 @@ pub struct ShowEntry {
     pub body: String,
 }
 
+/// Version and embedded guidelines metadata returned by `msrust info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InfoEntry {
+    /// Version of the `msrust` binary.
+    pub version: String,
+    /// SHA-256 digest of the embedded guidelines text.
+    pub guidelines_sha256: String,
+    /// Upstream generation date from the guidelines text.
+    pub guidelines_date: String,
+}
+
 /// A command result rendered as Markdown text or one JSON document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
@@ -54,6 +65,12 @@ pub enum Output {
     List(Vec<ListEntry>),
     /// Full guidelines printed by `msrust show`.
     Show(Vec<ShowEntry>),
+    /// Agent instructions printed by `msrust agents`.
+    Agents(String),
+    /// Metadata printed by `msrust info`.
+    Info(InfoEntry),
+    /// License text printed by `msrust info --license`.
+    License(String),
 }
 
 impl Output {
@@ -81,6 +98,9 @@ impl Output {
                 Self::Topics(entries) => serde_json::to_string_pretty(entries)?,
                 Self::List(entries) => serde_json::to_string_pretty(entries)?,
                 Self::Show(entries) => serde_json::to_string_pretty(entries)?,
+                Self::Agents(block) => serde_json::to_string_pretty(block)?,
+                Self::Info(entry) => serde_json::to_string_pretty(entry)?,
+                Self::License(text) => serde_json::to_string_pretty(text)?,
             };
             Ok(rendered)
         } else {
@@ -88,9 +108,19 @@ impl Output {
                 Self::Topics(entries) => render_topics(entries),
                 Self::List(entries) => render_list(entries),
                 Self::Show(entries) => render_show(entries),
+                Self::Agents(block) => block.clone(),
+                Self::Info(entry) => render_info(entry),
+                Self::License(text) => text.clone(),
             })
         }
     }
+}
+
+fn render_info(entry: &InfoEntry) -> String {
+    format!(
+        "- `msrust` version: `{}`\n- Guidelines SHA-256: `{}`\n- Guidelines date: `{}`",
+        entry.version, entry.guidelines_sha256, entry.guidelines_date
+    )
 }
 
 fn render_topics(entries: &[TopicEntry]) -> String {

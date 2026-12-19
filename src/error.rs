@@ -19,6 +19,7 @@ enum ErrorKind {
         suggestions: Vec<String>,
     },
     Serialize(serde_json::Error),
+    File(String),
 }
 
 /// Which names a not-found error searched.
@@ -55,6 +56,14 @@ impl CliError {
         }
     }
 
+    /// Create a file error with a message that names the file and action.
+    pub(crate) fn file(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::File(message.into()),
+            backtrace: Backtrace::capture(),
+        }
+    }
+
     /// Return `true` when a guideline id or topic slug matched nothing.
     #[must_use]
     pub fn is_not_found(&self) -> bool {
@@ -66,7 +75,7 @@ impl CliError {
     pub fn suggestions(&self) -> &[String] {
         match &self.kind {
             ErrorKind::NotFound { suggestions, .. } => suggestions,
-            ErrorKind::Serialize(_) => &[],
+            ErrorKind::Serialize(_) | ErrorKind::File(_) => &[],
         }
     }
 
@@ -74,7 +83,7 @@ impl CliError {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match &self.kind {
-            ErrorKind::NotFound { .. } | ErrorKind::Serialize(_) => 1,
+            ErrorKind::NotFound { .. } | ErrorKind::Serialize(_) | ErrorKind::File(_) => 1,
         }
     }
 }
@@ -106,6 +115,9 @@ impl fmt::Display for CliError {
             },
             ErrorKind::Serialize(error) => {
                 write!(f, "cannot render JSON output: {error}")?;
+            }
+            ErrorKind::File(message) => {
+                f.write_str(message)?;
             }
         }
         if self.backtrace.status() == BacktraceStatus::Captured {

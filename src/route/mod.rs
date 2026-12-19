@@ -18,6 +18,179 @@ use signals::Manifest;
 /// Maximum number of task search hits that route to guidelines.
 const TASK_HITS: usize = 5;
 
+/// Minimum score fraction of the top task hit required to keep a hit.
+///
+/// Chosen from the ten-task check: `0.4` keeps related multi-hit groups such
+/// as `M-LOG-OVERHEAD` (0.49) and `M-LOG-NOT-PRINT` (0.42) for `"add logging
+/// to the http client"` and `M-PANIC-ON-BUG` (0.56) for `"managing errors in
+/// libraries"`, while dropping weak tail hits such as `M-OOBE` (0.32),
+/// `M-CARGO-WORKSPACE` (0.16), and `M-UNSOUND` (0.10).
+const TASK_SCORE_RATIO: f64 = 0.4;
+
+/// Minimum absolute search score required to keep a task hit.
+///
+/// In this 90-guideline corpus a single body match scores at most about 4.1
+/// (`BODY_WEIGHT * idf(df=1)`), whereas a single `<why>` match starts near 8.4
+/// and repeated body hits on rare terms (`miri`, `ohno`, `tracing`, `mock`,
+/// `clippy`) score 6.08 to 6.59. Setting the floor at `6.0` drops body-only
+/// noise such as `"add a CLI flag"` (`M-TEST-UTIL` at 4.94, `M-LOG-NOT-PRINT`
+/// at 4.11) while keeping those rare-term matches.
+const TASK_MIN_SCORE: f64 = 6.0;
+
+/// Generic task verbs and filler ignored only when routing task text.
+///
+/// Kept separate from `search::STOP_WORDS` so explicit `msrust search` queries
+/// keep their existing ranking and acceptance tests.
+const TASK_STOP_WORDS: &[&str] = &[
+    "about",
+    "add",
+    "added",
+    "adding",
+    "adds",
+    "all",
+    "allow",
+    "allows",
+    "also",
+    "any",
+    "around",
+    "avoid",
+    "avoided",
+    "avoiding",
+    "avoids",
+    "better",
+    "bug",
+    "bugs",
+    "change",
+    "changed",
+    "changes",
+    "changing",
+    "check",
+    "checked",
+    "checking",
+    "checks",
+    "clean",
+    "cleanup",
+    "code",
+    "create",
+    "created",
+    "creates",
+    "creating",
+    "current",
+    "delete",
+    "deleted",
+    "deletes",
+    "deleting",
+    "ensure",
+    "ensures",
+    "existing",
+    "file",
+    "files",
+    "fix",
+    "fixed",
+    "fixes",
+    "fixing",
+    "fn",
+    "function",
+    "functions",
+    "get",
+    "gets",
+    "getting",
+    "good",
+    "handle",
+    "handled",
+    "handles",
+    "handling",
+    "implement",
+    "implemented",
+    "implementing",
+    "implements",
+    "improve",
+    "improved",
+    "improves",
+    "improving",
+    "issue",
+    "issues",
+    "just",
+    "keep",
+    "keeping",
+    "keeps",
+    "logic",
+    "made",
+    "make",
+    "makes",
+    "making",
+    "manage",
+    "managed",
+    "manages",
+    "managing",
+    "more",
+    "move",
+    "moved",
+    "moves",
+    "moving",
+    "need",
+    "needed",
+    "needs",
+    "new",
+    "old",
+    "only",
+    "out",
+    "over",
+    "part",
+    "project",
+    "refactor",
+    "refactored",
+    "refactoring",
+    "refactors",
+    "remove",
+    "removed",
+    "removes",
+    "removing",
+    "rename",
+    "renamed",
+    "renames",
+    "renaming",
+    "replace",
+    "replaced",
+    "replaces",
+    "replacing",
+    "repo",
+    "repository",
+    "run",
+    "running",
+    "runs",
+    "set",
+    "sets",
+    "setting",
+    "simple",
+    "small",
+    "some",
+    "support",
+    "supported",
+    "supporting",
+    "supports",
+    "task",
+    "thing",
+    "things",
+    "up",
+    "update",
+    "updated",
+    "updates",
+    "updating",
+    "use",
+    "used",
+    "uses",
+    "using",
+    "via",
+    "way",
+    "work",
+    "write",
+    "writes",
+    "writing",
+    "written",
+    "wrote",
+];
+
 /// Maximum number of `.rs` files read during one repository scan.
 pub(crate) const MAX_RS_FILES: usize = 2000;
 
@@ -162,21 +335,48 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
     })
 }
 
-/// Add reasons for the top ranked search hits for task text.
+/// Add reasons for ranked task search hits that clear the relevance floor.
 fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, Vec<String>>) {
+    let query = filter_task_text(task);
+    if query.is_empty() {
+        return;
+    }
     let options = SearchOptions {
         limit: TASK_HITS,
         topic: None,
     };
-    for hit in search(corpus, task, &options) {
-        let words = matched_query_words(task, hit.guideline);
-        let reason = if words.is_empty() {
-            format!("task text matches: {}", task.trim())
-        } else {
-            format!("task text matches: {}", words.join(" "))
-        };
+    let hits = search(corpus, &query, &options);
+    let Some(top_score) = hits.iter().map(|hit| hit.score).reduce(f64::max) else {
+        return;
+    };
+    let floor = TASK_MIN_SCORE.max(top_score * TASK_SCORE_RATIO);
+    for hit in hits {
+        if hit.score < floor {
+            continue;
+        }
+        let words = matched_query_words(&query, hit.guideline);
+        if words.is_empty() {
+            continue;
+        }
+        let reason = format!("task text matches: {}", words.join(" "));
         add_reason(reasons, hit.guideline.id.as_str(), &reason);
     }
+}
+
+/// Drop generic task verbs and filler from `task` before search.
+///
+/// Surrounding punctuation is stripped only for the stop-word check so
+/// hyphenated guideline ids such as `M-UNSAFE` reach [`search`] intact.
+fn filter_task_text(task: &str) -> String {
+    task.split_whitespace()
+        .filter(|raw| {
+            let word = raw
+                .trim_matches(|ch: char| !(ch.is_alphanumeric() || ch == '-'))
+                .to_lowercase();
+            !word.is_empty() && !TASK_STOP_WORDS.contains(&word.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Read a file as UTF-8 text, naming the path on failure.

@@ -721,6 +721,29 @@ fn task_noise_generic_verbs_and_filler_select_no_guidelines() {
 }
 
 #[test]
+fn task_noise_joined_and_inflected_stop_words_select_no_guidelines() {
+    for task in [
+        "add/fix the code",
+        "quick bug-fix",
+        "code clean-up",
+        "cleaning up the parser",
+        "get the parser working",
+    ] {
+        let output = run(&["route", "--task", task, "--json"]);
+        assert_eq!(output.status.code(), Some(0), "task: {task:?}");
+        assert_eq!(
+            stderr(&output),
+            "msrust route: no guidelines match the task\n",
+            "task: {task:?}"
+        );
+        let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+        assert_baseline(&doc);
+        assert_empty(selected(&doc));
+        assert_empty(topics(&doc));
+    }
+}
+
+#[test]
 fn task_no_match_with_repo_or_file_keeps_signals_and_omits_note() {
     let bin_repo = fixture("bin-crate");
     let repo_doc = json_doc(&run(&[

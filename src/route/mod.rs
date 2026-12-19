@@ -69,6 +69,9 @@ const TASK_STOP_WORDS: &[&str] = &[
     "checking",
     "checks",
     "clean",
+    "cleaned",
+    "cleaning",
+    "cleans",
     "cleanup",
     "code",
     "create",
@@ -184,6 +187,9 @@ const TASK_STOP_WORDS: &[&str] = &[
     "via",
     "way",
     "work",
+    "worked",
+    "working",
+    "works",
     "write",
     "writes",
     "writing",
@@ -337,7 +343,7 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
 
 /// Add reasons for ranked task search hits that clear the relevance floor.
 fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, Vec<String>>) {
-    let query = filter_task_text(task);
+    let query = filter_task_text(corpus, task);
     if query.is_empty() {
         return;
     }
@@ -365,18 +371,41 @@ fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, V
 
 /// Drop generic task verbs and filler from `task` before search.
 ///
-/// Surrounding punctuation is stripped only for the stop-word check so
-/// hyphenated guideline ids such as `M-UNSAFE` reach [`search`] intact.
-fn filter_task_text(task: &str) -> String {
-    task.split_whitespace()
-        .filter(|raw| {
-            let word = raw
-                .trim_matches(|ch: char| !(ch.is_alphanumeric() || ch == '-'))
-                .to_lowercase();
-            !word.is_empty() && !TASK_STOP_WORDS.contains(&word.as_str())
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// A word that names a guideline id, such as `M-UNSAFE,` or
+/// `static-verification`, reaches [`search`] whole. Any other word is split at
+/// every non-alphanumeric character, as [`search`] tokenizes it, and each piece
+/// that [`TASK_STOP_WORDS`] lists is dropped, so `bug-fix` and `add/fix` drop
+/// entirely and `error-handling` keeps only `error`. A word that loses no piece
+/// reaches [`search`] unchanged. Pieces are compared as written, not by stem,
+/// so `settings` and `tasks` stay in the query.
+fn filter_task_text(corpus: &Corpus, task: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for raw in task.split_whitespace() {
+        let word = raw.trim_matches(|ch: char| !(ch.is_alphanumeric() || ch == '-'));
+        if word.is_empty() {
+            continue;
+        }
+        if corpus.guideline(word).is_some() {
+            kept.push(raw.to_owned());
+            continue;
+        }
+        let lowered = word.to_lowercase();
+        let pieces: Vec<&str> = lowered
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        let survivors: Vec<&str> = pieces
+            .iter()
+            .copied()
+            .filter(|piece| !TASK_STOP_WORDS.contains(piece))
+            .collect();
+        if survivors.len() == pieces.len() {
+            kept.push(raw.to_owned());
+        } else {
+            kept.extend(survivors.into_iter().map(str::to_owned));
+        }
+    }
+    kept.join(" ")
 }
 
 /// Read a file as UTF-8 text, naming the path on failure.

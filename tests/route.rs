@@ -840,7 +840,7 @@ fn task_named_id_is_kept_below_the_relevance_floor() {
 }
 
 #[test]
-fn task_hyphenated_id_is_kept_beside_topic_hits() {
+fn task_hyphenated_id_is_kept_without_echo_hits() {
     let doc = json_doc(&run(&[
         "route",
         "--task",
@@ -854,9 +854,27 @@ fn task_hyphenated_id_is_kept_beside_topic_hits() {
         "selected: {selected_ids:?}"
     );
     assert!(
-        selected_ids.contains(&"M-UNSAFE"),
+        !selected_ids.contains(&"M-AVOID-STATICS"),
         "selected: {selected_ids:?}"
     );
+}
+
+#[test]
+fn task_naming_an_id_does_not_lower_the_floor_for_other_hits() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "set target-cpu for release builds",
+        "--json",
+    ]));
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&"M-TARGET-CPU"),
+        "selected: {selected_ids:?}"
+    );
+    for weak in ["M-SHRINK-TO-FIT", "M-LATEST-EDITION"] {
+        assert!(!selected_ids.contains(&weak), "selected: {selected_ids:?}");
+    }
 }
 
 #[test]

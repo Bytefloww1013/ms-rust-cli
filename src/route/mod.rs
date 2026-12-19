@@ -20,8 +20,8 @@ const TASK_HITS: usize = 5;
 
 /// Minimum score fraction of the top task hit required to keep a hit.
 ///
-/// Guideline ids that the task names are exempt and do not count as the top
-/// hit, so the fraction applies only among the other hits.
+/// Guideline ids that the task names are exempt from the floor but still count
+/// as the top hit, so naming an id does not lower the floor for the other hits.
 ///
 /// Chosen from the ten-task check: `0.4` keeps related multi-hit groups such
 /// as `M-LOG-OVERHEAD` (0.49) and `M-LOG-NOT-PRINT` (0.42) for `"add logging
@@ -355,9 +355,9 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
 
 /// Add reasons for ranked task search hits that clear the relevance floor.
 ///
-/// A guideline id that the task names is always kept. Its id boost does not
-/// count toward the top score, so naming one id does not push a second named
-/// id or the topic hits below the floor.
+/// A guideline id that the task names is always kept. The top score is taken
+/// over every hit, named ones included, so a named id never lets weak
+/// unrelated hits through.
 fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, Vec<String>>) {
     let query = filter_task_text(corpus, task);
     if query.is_empty() {
@@ -369,11 +369,7 @@ fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, V
     };
     let hits = search(corpus, &query, &options);
     let named = exact_id_matches(&query);
-    let top_score = hits
-        .iter()
-        .filter(|hit| !named.contains(&hit.guideline.id))
-        .map(|hit| hit.score)
-        .reduce(f64::max);
+    let top_score = hits.iter().map(|hit| hit.score).reduce(f64::max);
     let floor = top_score.map_or(TASK_MIN_SCORE, |top| {
         TASK_MIN_SCORE.max(top * TASK_SCORE_RATIO)
     });

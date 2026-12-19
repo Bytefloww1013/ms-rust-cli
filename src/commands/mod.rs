@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod info;
 pub mod list;
+pub mod search;
 pub mod show;
 pub mod topics;
 
@@ -14,18 +15,6 @@ use crate::error::CliError;
 /// Five keeps stderr concise for agents and humans while still covering common
 /// typos and close section names.
 const MAX_SUGGESTIONS: usize = 5;
-
-/// Find a section by its slug, ignoring case and an optional `-guidelines` suffix.
-pub(crate) fn section_by_slug<'a>(corpus: &'a Corpus, query: &str) -> Option<&'a Section> {
-    let wanted = query.trim().to_lowercase();
-    if wanted.is_empty() {
-        return None;
-    }
-    corpus.sections().iter().find(|section| {
-        let slug = section.slug();
-        slug == wanted || slug.strip_suffix("-guidelines") == Some(wanted.as_str())
-    })
-}
 
 /// Build a not-found error with suggested ids and topic slugs.
 pub(crate) fn not_found(corpus: &Corpus, query: &str) -> CliError {

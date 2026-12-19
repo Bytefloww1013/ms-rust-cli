@@ -5,7 +5,7 @@ use clap::{CommandFactory, Parser};
 use ms_rust_cli::cli::{Cli, Command};
 use ms_rust_cli::commands::agents;
 use ms_rust_cli::commands::info;
-use ms_rust_cli::commands::{list, show, topics};
+use ms_rust_cli::commands::{list, search, show, topics};
 use ms_rust_cli::corpus::corpus;
 use ms_rust_cli::error::CliError;
 
@@ -25,6 +25,7 @@ fn main() -> ExitCode {
         Command::Topics(args) => topics::run(args, corpus()),
         Command::List(args) => list::run(args, corpus()),
         Command::Show(args) => show::run(args, corpus()),
+        Command::Search(args) => search::run(args, corpus()),
         Command::Agents(args) => agents::run(args),
         Command::Info(args) => info::run(args),
     };
@@ -51,6 +52,8 @@ fn empty_output_note(command: &Command) -> String {
             [] => "no guidelines found".to_owned(),
             targets => format!("no guidelines in topics {}", targets.join(", ")),
         },
+        // `search::run` returns a no-hits error instead of an empty `Output::Search`.
+        Command::Search(_) => "no guidelines match".to_owned(),
         Command::Agents(_) => "no agent instructions found".to_owned(),
         Command::Info(_) => "no tool information found".to_owned(),
     }

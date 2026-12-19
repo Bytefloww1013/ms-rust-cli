@@ -1,8 +1,8 @@
 //! `msrust show` command.
 
 use crate::cli::ShowArgs;
-use crate::commands::{not_found, section_by_slug};
-use crate::corpus::{Corpus, Guideline, Section};
+use crate::commands::not_found;
+use crate::corpus::{Corpus, Guideline};
 use crate::error::CliError;
 use crate::output::{Output, ShowEntry};
 
@@ -16,9 +16,9 @@ pub fn run(args: &ShowArgs, corpus: &Corpus) -> Result<Output, CliError> {
     let mut entries = Vec::new();
     for target in &args.targets {
         if let Some(guideline) = corpus.guideline(target) {
-            let section = section_slug(corpus, &guideline.section);
+            let section = corpus.section_slug(&guideline.section);
             entries.push(entry(guideline, &section));
-        } else if let Some(section) = section_by_slug(corpus, target) {
+        } else if let Some(section) = corpus.section_by_slug(target) {
             let slug = section.slug();
             for guideline in &section.guidelines {
                 entries.push(entry(guideline, &slug));
@@ -39,13 +39,4 @@ fn entry(guideline: &Guideline, section: &str) -> ShowEntry {
         version: guideline.version.clone(),
         body: guideline.body.clone(),
     }
-}
-
-fn section_slug(corpus: &Corpus, title: &str) -> String {
-    corpus
-        .sections()
-        .iter()
-        .find(|section| section.title == title)
-        .map(Section::slug)
-        .expect("guideline section exists in corpus")
 }

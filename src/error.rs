@@ -19,6 +19,9 @@ enum ErrorKind {
         scope: NotFoundScope,
         suggestions: Vec<String>,
     },
+    NoHits {
+        query: String,
+    },
     Serialize(serde_json::Error),
     File {
         message: String,
@@ -55,6 +58,16 @@ impl CliError {
                 query: query.into(),
                 scope: NotFoundScope::Topic,
                 suggestions,
+            },
+            backtrace: Backtrace::capture(),
+        }
+    }
+
+    /// Create a one-line error when a search query matches nothing.
+    pub(crate) fn no_hits(query: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::NoHits {
+                query: query.into(),
             },
             backtrace: Backtrace::capture(),
         }
@@ -99,7 +112,7 @@ impl CliError {
     pub fn suggestions(&self) -> &[String] {
         match &self.kind {
             ErrorKind::NotFound { suggestions, .. } => suggestions,
-            ErrorKind::Serialize(_) | ErrorKind::File { .. } => &[],
+            ErrorKind::NoHits { .. } | ErrorKind::Serialize(_) | ErrorKind::File { .. } => &[],
         }
     }
 
@@ -107,7 +120,10 @@ impl CliError {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match &self.kind {
-            ErrorKind::NotFound { .. } | ErrorKind::Serialize(_) | ErrorKind::File { .. } => 1,
+            ErrorKind::NotFound { .. }
+            | ErrorKind::NoHits { .. }
+            | ErrorKind::Serialize(_)
+            | ErrorKind::File { .. } => 1,
         }
     }
 }
@@ -137,6 +153,9 @@ impl fmt::Display for CliError {
                     }
                 }
             },
+            ErrorKind::NoHits { query } => {
+                return write!(f, "no guidelines match: {query}");
+            }
             ErrorKind::Serialize(error) => {
                 write!(f, "cannot render JSON output: {error}")?;
             }
@@ -159,7 +178,9 @@ impl std::error::Error for CliError {
                 source: Some(error),
                 ..
             } => Some(error),
-            ErrorKind::NotFound { .. } | ErrorKind::File { source: None, .. } => None,
+            ErrorKind::NotFound { .. }
+            | ErrorKind::NoHits { .. }
+            | ErrorKind::File { source: None, .. } => None,
         }
     }
 }

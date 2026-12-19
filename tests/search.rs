@@ -160,6 +160,21 @@ fn bare_id_words_do_not_pin_multiword_queries() {
 }
 
 #[test]
+fn search_blank_topic_matches_no_sections() {
+    for topic in ["", "   "] {
+        let hits = search(
+            corpus(),
+            "unsafe",
+            &SearchOptions {
+                limit: 10,
+                topic: Some(topic.to_owned()),
+            },
+        );
+        assert!(hits.is_empty(), "topic {topic:?} matched guidelines");
+    }
+}
+
+#[test]
 fn search_options_limit_zero_returns_no_hits() {
     let hits = search(
         corpus(),

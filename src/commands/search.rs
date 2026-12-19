@@ -1,8 +1,8 @@
 //! `msrust search` command.
 
 use crate::cli::SearchArgs;
-use crate::commands::{section_by_slug, topic_not_found};
-use crate::corpus::{Corpus, Guideline, Section};
+use crate::commands::topic_not_found;
+use crate::corpus::{Corpus, Guideline};
 use crate::error::CliError;
 use crate::output::{Output, SearchEntry};
 use crate::search::{SearchOptions, search};
@@ -16,8 +16,9 @@ use crate::search::{SearchOptions, search};
 pub fn run(args: &SearchArgs, corpus: &Corpus) -> Result<Output, CliError> {
     let topic = match &args.topic {
         Some(topic) => {
-            let section =
-                section_by_slug(corpus, topic).ok_or_else(|| topic_not_found(corpus, topic))?;
+            let section = corpus
+                .section_by_slug(topic)
+                .ok_or_else(|| topic_not_found(corpus, topic))?;
             Some(section.slug())
         }
         None => None,
@@ -42,19 +43,10 @@ fn entry(corpus: &Corpus, guideline: &Guideline, score: f64, full: bool) -> Sear
     SearchEntry {
         id: guideline.id.as_str().to_owned(),
         title: guideline.title.clone(),
-        section: section_slug(corpus, &guideline.section),
+        section: corpus.section_slug(&guideline.section),
         why: guideline.why.clone(),
         score,
         body: full.then(|| guideline.body.clone()),
         version: guideline.version.clone(),
     }
-}
-
-fn section_slug(corpus: &Corpus, title: &str) -> String {
-    corpus
-        .sections()
-        .iter()
-        .find(|section| section.title == title)
-        .map(Section::slug)
-        .expect("guideline section exists in corpus")
 }

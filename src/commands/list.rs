@@ -1,7 +1,7 @@
 //! `msrust list` command.
 
 use crate::cli::ListArgs;
-use crate::commands::{section_by_slug, topic_not_found};
+use crate::commands::topic_not_found;
 use crate::corpus::{Corpus, Guideline};
 use crate::error::CliError;
 use crate::output::{ListEntry, Output};
@@ -13,8 +13,9 @@ use crate::output::{ListEntry, Output};
 /// Returns a not-found error when `--topic` names no section.
 pub fn run(args: &ListArgs, corpus: &Corpus) -> Result<Output, CliError> {
     let entries = if let Some(topic) = &args.topic {
-        let section =
-            section_by_slug(corpus, topic).ok_or_else(|| topic_not_found(corpus, topic))?;
+        let section = corpus
+            .section_by_slug(topic)
+            .ok_or_else(|| topic_not_found(corpus, topic))?;
         let slug = section.slug();
         section
             .guidelines

@@ -123,6 +123,19 @@ impl Section {
             .collect::<Vec<_>>()
             .join("-")
     }
+
+    /// Return `true` when this section's slug matches `query`.
+    ///
+    /// Matching ignores case, surrounding whitespace, and an optional
+    /// `-guidelines` suffix. A blank query matches no section.
+    pub(crate) fn slug_matches(&self, query: &str) -> bool {
+        let wanted = query.trim().to_lowercase();
+        if wanted.is_empty() {
+            return false;
+        }
+        let slug = self.slug();
+        slug == wanted || slug.strip_suffix("-guidelines") == Some(wanted.as_str())
+    }
 }
 
 /// Parsed guidelines organized into sections with lookup by id.
@@ -191,6 +204,29 @@ impl Corpus {
         self.sections
             .iter()
             .flat_map(|section| section.guidelines.iter())
+    }
+
+    /// Find a section by its slug, ignoring case and an optional `-guidelines` suffix.
+    #[must_use]
+    pub(crate) fn section_by_slug(&self, query: &str) -> Option<&Section> {
+        self.sections
+            .iter()
+            .find(|section| section.slug_matches(query))
+    }
+
+    /// Return the slug of the section titled `title`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no section has that title. Guideline section titles always
+    /// come from the parsed corpus.
+    #[must_use]
+    pub(crate) fn section_slug(&self, title: &str) -> String {
+        self.sections
+            .iter()
+            .find(|section| section.title == title)
+            .map(Section::slug)
+            .expect("guideline section exists in corpus")
     }
 
     /// Look up a guideline by id, ignoring case and the `M-` prefix.

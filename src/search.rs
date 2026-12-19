@@ -92,20 +92,14 @@ pub fn search<'a>(corpus: &'a Corpus, query: &str, options: &SearchOptions) -> V
 
     let terms = query_terms(query);
     let exact_ids = exact_id_matches(query);
-    let wanted_topic = options
-        .topic
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_lowercase)
-        .filter(|topic| !topic.is_empty());
 
     let mut hits: Vec<(usize, &Guideline, f64, bool)> = Vec::new();
     let mut doc_index = 0;
     for section in corpus.sections() {
-        let slug = section.slug();
-        let section_matches = wanted_topic.as_deref().is_none_or(|wanted| {
-            slug == wanted || slug.strip_suffix("-guidelines") == Some(wanted)
-        });
+        let section_matches = options
+            .topic
+            .as_deref()
+            .is_none_or(|topic| section.slug_matches(topic));
         for guideline in &section.guidelines {
             let order = doc_index;
             let entry = index.entries.get(doc_index);

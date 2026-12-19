@@ -16,18 +16,6 @@ use crate::error::CliError;
 /// typos and close section names.
 const MAX_SUGGESTIONS: usize = 5;
 
-/// Find a section by its slug, ignoring case and an optional `-guidelines` suffix.
-pub(crate) fn section_by_slug<'a>(corpus: &'a Corpus, query: &str) -> Option<&'a Section> {
-    let wanted = query.trim().to_lowercase();
-    if wanted.is_empty() {
-        return None;
-    }
-    corpus.sections().iter().find(|section| {
-        let slug = section.slug();
-        slug == wanted || slug.strip_suffix("-guidelines") == Some(wanted.as_str())
-    })
-}
-
 /// Build a not-found error with suggested ids and topic slugs.
 pub(crate) fn not_found(corpus: &Corpus, query: &str) -> CliError {
     CliError::not_found(query, suggestions(corpus, query))

@@ -52,6 +52,7 @@ fn empty_output_note(command: &Command) -> String {
             [] => "no guidelines found".to_owned(),
             targets => format!("no guidelines in topics {}", targets.join(", ")),
         },
+        // `search::run` returns a no-hits error instead of an empty `Output::Search`.
         Command::Search(_) => "no guidelines match".to_owned(),
         Command::Agents(_) => "no agent instructions found".to_owned(),
         Command::Info(_) => "no tool information found".to_owned(),

@@ -3,14 +3,14 @@
 mod rules;
 mod signals;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::corpus::{Corpus, Guideline};
+use crate::corpus::Corpus;
 use crate::error::CliError;
-use crate::search::{SearchOptions, search};
+use crate::search::{SearchOptions, matched_query_words, search};
 
 use rules::{RULES, Signal, Target};
 use signals::Manifest;
@@ -163,7 +163,7 @@ fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, V
         topic: None,
     };
     for hit in search(corpus, task, &options) {
-        let words = matched_task_words(task, hit.guideline);
+        let words = matched_query_words(task, hit.guideline);
         let reason = if words.is_empty() {
             format!("task text matches: {}", task.trim())
         } else {
@@ -171,48 +171,6 @@ fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, V
         };
         add_reason(reasons, hit.guideline.id.as_str(), &reason);
     }
-}
-
-/// Short common English words omitted from task match reasons.
-const TASK_STOP_WORDS: &[&str] = &[
-    "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "had", "has", "have", "in",
-    "into", "is", "it", "its", "of", "on", "or", "that", "the", "this", "to", "with",
-];
-
-/// Return task words that occur in the matched guideline text.
-fn matched_task_words(task: &str, guideline: &Guideline) -> Vec<String> {
-    let haystack = format!(
-        "{} {} {} {}",
-        guideline.id.as_str(),
-        guideline.title,
-        guideline.why,
-        guideline.body
-    )
-    .to_lowercase();
-    let haystack_words: HashSet<&str> = haystack
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .collect();
-    let mut words = Vec::new();
-    for raw in task.split_whitespace() {
-        let word = raw.trim_matches(|ch: char| !(ch.is_alphanumeric() || ch == '-' || ch == '_'));
-        if word.chars().count() < 2 {
-            continue;
-        }
-        let lower = word.to_lowercase();
-        if TASK_STOP_WORDS.contains(&lower.as_str()) {
-            continue;
-        }
-        let matched = if lower.contains('-') || lower.contains('_') {
-            haystack.contains(&lower)
-        } else {
-            haystack_words.contains(lower.as_str())
-        };
-        if matched && !words.contains(&lower) {
-            words.push(lower);
-        }
-    }
-    words
 }
 
 /// Read a file as UTF-8 text, naming the path on failure.

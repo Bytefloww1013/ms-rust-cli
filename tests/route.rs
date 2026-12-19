@@ -615,6 +615,60 @@ fn task_text_routes_through_search_without_stop_word_noise() {
 }
 
 #[test]
+fn task_reason_managing_errors_in_libraries_stems_and_drops_stop_words() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "managing errors in libraries",
+        "--json",
+    ]));
+    assert_eq!(
+        reasons(find_entry(selected(&doc), "M-FROM-ERROR")),
+        ["task text matches: errors"]
+    );
+}
+
+#[test]
+fn task_reason_cloning_services_includes_stemmed_cloning() {
+    let doc = json_doc(&run(&["route", "--task", "cloning services", "--json"]));
+    assert_eq!(
+        reasons(find_entry(selected(&doc), "M-SERVICES-CLONE")),
+        ["task text matches: cloning services"]
+    );
+}
+
+#[test]
+fn task_reason_feature_gates_includes_stemmed_gates() {
+    let doc = json_doc(&run(&["route", "--task", "feature gates", "--json"]));
+    assert_eq!(
+        reasons(find_entry(selected(&doc), "M-TEST-UTIL")),
+        ["task text matches: feature gates"]
+    );
+}
+
+#[test]
+fn task_reason_m_unsafe_distinguishes_exact_id_from_unsafe_token() {
+    let doc = json_doc(&run(&["route", "--task", "M-UNSAFE", "--json"]));
+    let entries = selected(&doc);
+    assert_eq!(
+        reasons(find_entry(entries, "M-UNSAFE")),
+        ["task text matches: m-unsafe"]
+    );
+    for id in [
+        "M-UNSAFE-IMPLIES-UB",
+        "M-UNSOUND",
+        "M-FFI-TRANSLATES",
+        "M-ESCAPE-HATCHES",
+    ] {
+        assert_eq!(
+            reasons(find_entry(entries, id)),
+            ["task text matches: unsafe"],
+            "unexpected reason for {id}"
+        );
+    }
+}
+
+#[test]
 fn task_matching_baseline_or_topic_guideline_keeps_entry_in_selected() {
     let doc = json_doc(&run(&["route", "--task", "magic values", "--json"]));
     assert_baseline(&doc);

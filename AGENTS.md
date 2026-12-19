@@ -13,3 +13,17 @@ Rust CLI project. Stack: rust (cargo).
 - Keep `CLAUDE.md` as `@AGENTS.md` and keep this file under 60 lines.
 - Stop and confirm before any destructive or irreversible step.
 - Run `bash scripts/verify.sh` before finishing any change.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues in `Bytefloww1013/ms-rust-cli` via `gh` (`PRs as a request surface: no`). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context (`GLOSSARY.md` + `docs/adr/` at the repo root, created lazily). See `docs/agents/domain.md`.

@@ -17,6 +17,7 @@
     "Cargo.toml",
     "LICENSE",
     "README.md",
+    "docs",
     "project_structure.json",
     "rust-toolchain.toml",
     "schemas",

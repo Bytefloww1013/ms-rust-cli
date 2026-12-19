@@ -160,6 +160,34 @@ fn bare_id_words_do_not_pin_multiword_queries() {
 }
 
 #[test]
+fn search_options_limit_zero_returns_no_hits() {
+    let hits = search(
+        corpus(),
+        "unsafe",
+        &SearchOptions {
+            limit: 0,
+            topic: None,
+        },
+    );
+    assert!(hits.is_empty());
+}
+
+#[test]
+fn search_command_limit_zero_is_a_usage_error() {
+    for args in [
+        &["search", "--limit", "0", "unsafe"][..],
+        &["search", "--limit", "0", "--json", "unsafe"][..],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(stdout(&output), "");
+        let error = stderr(&output);
+        assert!(error.contains("--limit"), "stderr: {error}");
+        assert!(error.contains("0"), "stderr: {error}");
+    }
+}
+
+#[test]
 fn search_options_limit_and_topic_scope_results() {
     let limited = search(
         corpus(),

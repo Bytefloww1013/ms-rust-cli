@@ -74,7 +74,12 @@ pub struct SearchArgs {
     #[arg(value_name = "WORDS", required = true)]
     pub words: Vec<String>,
     /// Maximum number of hits to print.
-    #[arg(long, value_name = "N", default_value_t = crate::search::DEFAULT_LIMIT)]
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = crate::search::DEFAULT_LIMIT,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
     pub limit: usize,
     /// Limit the search to one section slug, such as universal.
     #[arg(long, value_name = "SLUG")]

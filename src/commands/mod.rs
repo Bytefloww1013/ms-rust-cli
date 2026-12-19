@@ -26,6 +26,11 @@ pub(crate) fn not_found(corpus: &Corpus, query: &str) -> CliError {
     CliError::not_found(query, suggestions(corpus, query))
 }
 
+/// Build a not-found error with suggested topic slugs only.
+pub(crate) fn topic_not_found(corpus: &Corpus, query: &str) -> CliError {
+    CliError::topic_not_found(query, topic_suggestions(corpus, query))
+}
+
 /// Ranked candidate name for suggestion lookup.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Candidate {
@@ -37,11 +42,23 @@ struct Candidate {
 
 /// Return up to five nearest guideline ids and section slugs for `query`.
 pub(crate) fn suggestions(corpus: &Corpus, query: &str) -> Vec<String> {
+    rank_names(
+        corpus
+            .guidelines()
+            .map(|guideline| guideline.id.as_str().to_owned())
+            .chain(corpus.sections().iter().map(Section::slug)),
+        query,
+    )
+}
+
+/// Return up to five nearest section slugs for `query`.
+pub(crate) fn topic_suggestions(corpus: &Corpus, query: &str) -> Vec<String> {
+    rank_names(corpus.sections().iter().map(Section::slug), query)
+}
+
+fn rank_names(names: impl Iterator<Item = String>, query: &str) -> Vec<String> {
     let wanted = query.to_lowercase();
-    let mut candidates: Vec<Candidate> = corpus
-        .guidelines()
-        .map(|guideline| guideline.id.as_str().to_owned())
-        .chain(corpus.sections().iter().map(Section::slug))
+    let mut candidates: Vec<Candidate> = names
         .map(|name| {
             let lower = name.to_lowercase();
             let prefix = common_prefix_len(&wanted, &lower);

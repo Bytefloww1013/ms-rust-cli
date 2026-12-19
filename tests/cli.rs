@@ -179,6 +179,7 @@ fn show_unknown_id_exits_one_and_suggests_existing_id() {
     assert_eq!(stdout(&output), "");
 
     let error = stderr(&output);
+    assert!(error.contains("guideline or topic not found: M-NOPE"));
     assert!(error.contains("M-NOPE"));
     assert!(error.contains("closest ids or topics:"));
     assert!(error.contains("M-OOBE"), "stderr: {error}");
@@ -191,8 +192,42 @@ fn list_unknown_topic_exits_one_and_suggests_slug() {
     assert_eq!(stdout(&output), "");
 
     let error = stderr(&output);
-    assert!(error.contains("universal-guides"));
+    assert!(error.contains("topic not found: universal-guides"));
+    assert!(error.contains("closest topics:"));
     assert!(error.contains("universal-guidelines"), "stderr: {error}");
+}
+
+#[test]
+fn list_unknown_id_as_topic_suggests_only_topic_slugs() {
+    let output = run(&["list", "--topic", "M-APP-ERROR"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+
+    let error = stderr(&output);
+    assert!(
+        error.starts_with("topic not found: M-APP-ERROR\n"),
+        "stderr: {error}"
+    );
+    assert!(!error.contains("ids or topics"), "stderr: {error}");
+    let suggested: Vec<&str> = error
+        .lines()
+        .find_map(|line| line.strip_prefix("closest topics: "))
+        .expect("stderr lists closest topics")
+        .split(", ")
+        .collect();
+    assert_ne!(suggested.len(), 0);
+    let topic_slugs: Vec<String> = ms_rust_cli::corpus::corpus()
+        .sections()
+        .iter()
+        .map(ms_rust_cli::corpus::Section::slug)
+        .collect();
+    for suggestion in &suggested {
+        assert!(
+            topic_slugs.iter().any(|slug| slug == suggestion),
+            "suggestion is not a topic slug: {suggestion}"
+        );
+    }
+    assert!(!suggested.contains(&"M-APP-ERROR"));
 }
 
 #[test]

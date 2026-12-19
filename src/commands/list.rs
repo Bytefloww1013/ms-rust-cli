@@ -1,7 +1,7 @@
 //! `msrust list` command.
 
 use crate::cli::ListArgs;
-use crate::commands::{not_found, section_by_slug};
+use crate::commands::{section_by_slug, topic_not_found};
 use crate::corpus::{Corpus, Guideline};
 use crate::error::CliError;
 use crate::output::{ListEntry, Output};
@@ -14,7 +14,8 @@ use crate::output::{ListEntry, Output};
 pub fn run(args: &ListArgs, corpus: &Corpus) -> Result<Output, CliError> {
     let mut entries = Vec::new();
     if let Some(topic) = &args.topic {
-        let section = section_by_slug(corpus, topic).ok_or_else(|| not_found(corpus, topic))?;
+        let section =
+            section_by_slug(corpus, topic).ok_or_else(|| topic_not_found(corpus, topic))?;
         let slug = section.slug();
         for guideline in &section.guidelines {
             entries.push(entry(&slug, guideline));

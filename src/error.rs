@@ -15,17 +15,40 @@ pub struct CliError {
 enum ErrorKind {
     NotFound {
         query: String,
+        scope: NotFoundScope,
         suggestions: Vec<String>,
     },
     Serialize(serde_json::Error),
 }
 
+/// Which names a not-found error searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotFoundScope {
+    /// Only section slugs were searched.
+    Topic,
+    /// Guideline ids and section slugs were searched.
+    IdOrTopic,
+}
+
 impl CliError {
-    /// Create a not-found error with suggested ids and topic slugs.
+    /// Create a not-found error with suggested guideline ids and topic slugs.
     pub(crate) fn not_found(query: impl Into<String>, suggestions: Vec<String>) -> Self {
         Self {
             kind: ErrorKind::NotFound {
                 query: query.into(),
+                scope: NotFoundScope::IdOrTopic,
+                suggestions,
+            },
+            backtrace: Backtrace::capture(),
+        }
+    }
+
+    /// Create a not-found error with suggested topic slugs.
+    pub(crate) fn topic_not_found(query: impl Into<String>, suggestions: Vec<String>) -> Self {
+        Self {
+            kind: ErrorKind::NotFound {
+                query: query.into(),
+                scope: NotFoundScope::Topic,
                 suggestions,
             },
             backtrace: Backtrace::capture(),
@@ -59,14 +82,28 @@ impl CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            ErrorKind::NotFound { query, suggestions } => {
-                write!(f, "guideline or topic not found: {query}")?;
-                if suggestions.is_empty() {
-                    write!(f, "\nno close ids or topics")?;
-                } else {
-                    write!(f, "\nclosest ids or topics: {}", suggestions.join(", "))?;
+            ErrorKind::NotFound {
+                query,
+                scope,
+                suggestions,
+            } => match scope {
+                NotFoundScope::Topic => {
+                    write!(f, "topic not found: {query}")?;
+                    if suggestions.is_empty() {
+                        write!(f, "\nno close topics")?;
+                    } else {
+                        write!(f, "\nclosest topics: {}", suggestions.join(", "))?;
+                    }
                 }
-            }
+                NotFoundScope::IdOrTopic => {
+                    write!(f, "guideline or topic not found: {query}")?;
+                    if suggestions.is_empty() {
+                        write!(f, "\nno close ids or topics")?;
+                    } else {
+                        write!(f, "\nclosest ids or topics: {}", suggestions.join(", "))?;
+                    }
+                }
+            },
             ErrorKind::Serialize(error) => {
                 write!(f, "cannot render JSON output: {error}")?;
             }

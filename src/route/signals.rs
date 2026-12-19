@@ -130,12 +130,14 @@ pub(crate) fn has_macro_rules(text: &str) -> bool {
 
 /// Return `true` when source declares an async function or awaits.
 pub(crate) fn has_async(text: &str) -> bool {
-    text.contains("async fn") || text.contains(".await")
+    text.contains("async fn") || contains_not_followed_by_ident(text, ".await")
 }
 
 /// Return `true` when source panics or unwraps.
 pub(crate) fn has_panic(text: &str) -> bool {
-    text.contains("panic!") || text.contains("unwrap(") || text.contains("expect(")
+    text.contains("panic!")
+        || contains_not_preceded_by_ident(text, "unwrap(")
+        || contains_not_preceded_by_ident(text, "expect(")
 }
 
 /// Return `true` when source uses static or thread-local state.
@@ -151,6 +153,34 @@ pub(crate) fn has_test_attribute(text: &str) -> bool {
 /// Return `true` when `byte` can be part of an identifier.
 fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Return `true` when `needle` occurs without a following identifier byte.
+fn contains_not_followed_by_ident(text: &str, needle: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = text[start..].find(needle) {
+        let end = start + offset + needle.len();
+        if end >= bytes.len() || !is_ident_byte(bytes[end]) {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Return `true` when `needle` occurs without a preceding identifier byte.
+fn contains_not_preceded_by_ident(text: &str, needle: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = text[start..].find(needle) {
+        let index = start + offset;
+        if index == 0 || !is_ident_byte(bytes[index - 1]) {
+            return true;
+        }
+        start = index + needle.len();
+    }
+    false
 }
 
 /// Return `true` when `rest` starts with `keyword` as a whole word.
@@ -207,7 +237,11 @@ mod tests {
     #[test]
     fn detects_async_functions_and_awaits() {
         assert!(has_async("async fn run() {}"));
+        assert!(has_async("let value = fetch().await"));
         assert!(has_async("let value = fetch().await;"));
+        assert!(has_async("let value = fetch().await?;"));
+        assert!(has_async("let _ = foo.await_result; foo.await;"));
+        assert!(!has_async("let _ = foo.await_result;"));
         assert!(!has_async("fn run() {}"));
     }
 
@@ -216,6 +250,9 @@ mod tests {
         assert!(has_panic("panic!(\"boom\");"));
         assert!(has_panic("let value = option.unwrap();"));
         assert!(has_panic("let value = result.expect(\"value\");"));
+        assert!(has_panic("fn my_unwrap(x: Option<i32>) { x.unwrap(); }"));
+        assert!(!has_panic("fn my_unwrap(x: i32) {}"));
+        assert!(!has_panic("fn my_expect(x: i32) {}"));
         assert!(!has_panic("fn safe() {}"));
     }
 

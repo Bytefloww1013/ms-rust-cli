@@ -132,8 +132,14 @@ pub struct Corpus {
 impl Corpus {
     /// Parse the combined guidelines text into sections and records.
     ///
-    /// Headings inside fenced code blocks are ignored. A section with no
-    /// guideline headings is kept with an empty guideline list.
+    /// Text before the first section separator is the preamble. The document
+    /// title is a level-1 heading (`# Title`) before that separator; it is not
+    /// a section. Outside fenced code blocks, a line that is exactly `---` is
+    /// a separator only when the next non-blank line is a level-1 heading or
+    /// when no next non-blank line exists. Any other `---` line is body text.
+    /// A level-1 heading after the first separator starts a section. Headings
+    /// inside fenced code blocks are ignored, and a section with no guideline
+    /// headings is kept with an empty guideline list.
     ///
     /// # Examples
     ///
@@ -267,6 +273,22 @@ fn closes_fence(open: &Fence, line: &str) -> bool {
     )
 }
 
+/// Return true when `lines[index]` is a `---` line that separates sections.
+///
+/// A separator is followed by a level-1 heading or ends the text.
+fn is_separator(lines: &[&str], index: usize) -> bool {
+    if lines[index].trim() != "---" {
+        return false;
+    }
+    match lines[index + 1..]
+        .iter()
+        .find(|line| !line.trim().is_empty())
+    {
+        Some(line) => line.starts_with("# "),
+        None => true,
+    }
+}
+
 /// Split the raw text into section titles and their line blocks.
 fn split_sections<'a>(lines: &[&'a str]) -> Vec<(String, Vec<&'a str>)> {
     let mut sections = Vec::new();
@@ -274,14 +296,14 @@ fn split_sections<'a>(lines: &[&'a str]) -> Vec<(String, Vec<&'a str>)> {
     let mut fence = FenceState::default();
     let mut preamble = true;
 
-    for &line in lines {
+    for (index, &line) in lines.iter().enumerate() {
         if fence.is_fenced(line) {
             if let Some((_, block)) = current.as_mut() {
                 block.push(line);
             }
             continue;
         }
-        if line.trim() == "---" {
+        if is_separator(lines, index) {
             if let Some(section) = current.take() {
                 sections.push(section);
             }

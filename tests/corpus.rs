@@ -260,6 +260,62 @@ fn parser_ignores_headings_in_fenced_code_blocks() {
 }
 
 #[test]
+fn parser_uses_dash_line_as_separator_only_before_heading_or_end() {
+    let text = "\
+# Document Title
+
+---
+
+# First Section
+
+## First rule (M-FIRST) { #M-FIRST }
+
+<why>first reason</why>
+
+Body before.
+
+---
+
+Body after the horizontal rule.
+
+## Second rule (M-SECOND) { #M-SECOND }
+
+<why>second reason</why>
+
+Second body.
+
+---
+
+# Second Section
+
+## Third rule (M-THIRD) { #M-THIRD }
+
+<why>third reason</why>
+
+Third body.
+
+---
+";
+    let parsed = Corpus::parse(text);
+    let titles: Vec<&str> = parsed
+        .sections()
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect();
+    assert_eq!(titles, vec!["First Section", "Second Section"]);
+    let ids: Vec<&str> = parsed.guidelines().map(|g| g.id.as_str()).collect();
+    assert_eq!(ids, vec!["M-FIRST", "M-SECOND", "M-THIRD"]);
+    let first = parsed.guideline("M-FIRST").expect("first rule exists");
+    assert!(
+        first
+            .body
+            .contains("---\n\nBody after the horizontal rule.")
+    );
+    let second = parsed.guideline("M-SECOND").expect("second rule exists");
+    assert_eq!(second.body, "Second body.");
+}
+
+#[test]
 fn parser_does_not_open_fence_on_backtick_info_string() {
     let text = "---\n\n# Test Section\n\n\
         ## Rule (M-RULE) { #M-RULE }\n\n<why>reason</why>\n\n\

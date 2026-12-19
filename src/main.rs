@@ -20,8 +20,27 @@ fn main() -> ExitCode {
     };
 
     match result.and_then(|output| output.render(json)) {
+        Ok(rendered) if !json && rendered.is_empty() => {
+            eprintln!("{}", empty_output_note(&command));
+            ExitCode::SUCCESS
+        }
         Ok(rendered) => write_output(&rendered),
         Err(error) => report_error(&error),
+    }
+}
+
+fn empty_output_note(command: &Command) -> String {
+    match command {
+        Command::Topics(_) => "no guidelines found".to_owned(),
+        Command::List(args) => args.topic.as_deref().map_or_else(
+            || "no guidelines found".to_owned(),
+            |topic| format!("no guidelines in topic {topic}"),
+        ),
+        Command::Show(args) => match args.targets.as_slice() {
+            [target] => format!("no guidelines in topic {target}"),
+            [] => "no guidelines found".to_owned(),
+            targets => format!("no guidelines in topics {}", targets.join(", ")),
+        },
     }
 }
 

@@ -392,6 +392,36 @@ fn no_subcommand_prints_help_and_exits_two() {
 }
 
 #[test]
+fn empty_sections_keep_stdout_empty_and_note_stderr() {
+    for (args, note) in [
+        (&["show", "safety"][..], "no guidelines in topic safety\n"),
+        (
+            &["list", "--topic", "library"][..],
+            "no guidelines in topic library\n",
+        ),
+        (
+            &["list", "--topic", "safety"][..],
+            "no guidelines in topic safety\n",
+        ),
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(0), "args: {args:?}");
+        assert_eq!(stdout(&output), "", "args: {args:?}");
+        assert_eq!(stderr(&output), note, "args: {args:?}");
+    }
+
+    for args in [
+        &["show", "safety", "--json"][..],
+        &["list", "--topic", "library", "--json"][..],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(0), "args: {args:?}");
+        assert_eq!(stdout(&output), "[]\n", "args: {args:?}");
+        assert_eq!(stderr(&output), "", "args: {args:?}");
+    }
+}
+
+#[test]
 fn closed_stdout_pipe_exits_successfully() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_msrust"))
         .args([

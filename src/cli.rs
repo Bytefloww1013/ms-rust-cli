@@ -34,6 +34,9 @@ pub enum Command {
     /// Print the full Markdown of guidelines or sections.
     #[command(after_help = "Example:\n  msrust show M-APP-ERROR")]
     Show(ShowArgs),
+    /// Rank guidelines by relevance to a query.
+    #[command(after_help = "Example:\n  msrust search unsafe --limit 3")]
+    Search(SearchArgs),
 }
 
 /// Arguments for the `topics` command.
@@ -54,4 +57,21 @@ pub struct ShowArgs {
     /// Guideline id or topic slug to print. Repeat the argument for more items.
     #[arg(value_name = "ID|TOPIC", required = true)]
     pub targets: Vec<String>,
+}
+
+/// Arguments for the `search` command.
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    /// Words to rank guidelines by.
+    #[arg(value_name = "WORDS", required = true)]
+    pub words: Vec<String>,
+    /// Maximum number of hits to print.
+    #[arg(long, value_name = "N", default_value_t = crate::search::DEFAULT_LIMIT)]
+    pub limit: usize,
+    /// Limit the search to one section slug, such as universal.
+    #[arg(long, value_name = "SLUG")]
+    pub topic: Option<String>,
+    /// Print each hit's full Markdown body after its summary line.
+    #[arg(long)]
+    pub full: bool,
 }

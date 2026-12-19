@@ -45,8 +45,29 @@ pub struct ShowEntry {
     pub body: String,
 }
 
+/// One guideline hit returned by `msrust search`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SearchEntry {
+    /// Normalized guideline id, such as `M-APP-ERROR`.
+    pub id: String,
+    /// Guideline title from the heading.
+    pub title: String,
+    /// Slug of the section that contains the guideline.
+    pub section: String,
+    /// Text inside the guideline's `<why>` tag.
+    pub why: String,
+    /// Relevance score, higher scores first.
+    pub score: f64,
+    /// Guideline Markdown body when `--full` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Text inside the optional `<version>` tag, omitted from JSON.
+    #[serde(skip)]
+    pub version: Option<String>,
+}
+
 /// A command result rendered as Markdown text or one JSON document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Output {
     /// Sections listed by `msrust topics`.
     Topics(Vec<TopicEntry>),
@@ -54,6 +75,8 @@ pub enum Output {
     List(Vec<ListEntry>),
     /// Full guidelines printed by `msrust show`.
     Show(Vec<ShowEntry>),
+    /// Ranked search hits printed by `msrust search`.
+    Search(Vec<SearchEntry>),
 }
 
 impl Output {
@@ -81,6 +104,7 @@ impl Output {
                 Self::Topics(entries) => serde_json::to_string_pretty(entries)?,
                 Self::List(entries) => serde_json::to_string_pretty(entries)?,
                 Self::Show(entries) => serde_json::to_string_pretty(entries)?,
+                Self::Search(entries) => serde_json::to_string_pretty(entries)?,
             };
             Ok(rendered)
         } else {
@@ -88,6 +112,7 @@ impl Output {
                 Self::Topics(entries) => render_topics(entries),
                 Self::List(entries) => render_list(entries),
                 Self::Show(entries) => render_show(entries),
+                Self::Search(entries) => render_search(entries),
             })
         }
     }
@@ -140,4 +165,36 @@ fn render_show_entry(entry: &ShowEntry) -> String {
         rendered.push_str(&entry.body);
     }
     rendered
+}
+
+fn render_search(entries: &[SearchEntry]) -> String {
+    let separator = if entries.first().is_some_and(|entry| entry.body.is_some()) {
+        "\n\n"
+    } else {
+        "\n"
+    };
+    entries
+        .iter()
+        .map(render_search_entry)
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+fn render_search_entry(entry: &SearchEntry) -> String {
+    let line = format!(
+        "- `{}` {}: {} ({})",
+        entry.id, entry.title, entry.why, entry.section
+    );
+    let Some(body) = &entry.body else {
+        return line;
+    };
+    let show = ShowEntry {
+        id: entry.id.clone(),
+        title: entry.title.clone(),
+        section: entry.section.clone(),
+        why: entry.why.clone(),
+        version: entry.version.clone(),
+        body: body.clone(),
+    };
+    format!("{line}\n\n{}", render_show_entry(&show))
 }

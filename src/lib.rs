@@ -9,3 +9,4 @@ pub mod commands;
 pub mod corpus;
 pub mod error;
 pub mod output;
+pub mod search;

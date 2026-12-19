@@ -1,0 +1,446 @@
+//! Full-text search over the embedded guidelines corpus.
+//!
+//! The module tokenizes and stems guideline fields, weights matches by field,
+//! and returns deterministic ranked hits. It uses the standard library only and
+//! does not depend on command-line parsing or output rendering.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use crate::corpus::{Corpus, Guideline, GuidelineId};
+
+/// Default maximum number of search hits.
+pub const DEFAULT_LIMIT: usize = 10;
+
+/// Weight for a match in a guideline id.
+const ID_WEIGHT: f64 = 10.0;
+/// Weight for a match in a guideline title.
+const TITLE_WEIGHT: f64 = 8.0;
+/// Weight for a match in a guideline `<why>` text.
+const WHY_WEIGHT: f64 = 3.0;
+/// Weight for a match in a guideline body.
+const BODY_WEIGHT: f64 = 1.0;
+/// Term frequency saturation constant.
+const K1: f64 = 1.2;
+/// Score added when a query word matches a guideline id exactly.
+const EXACT_ID_BONUS: f64 = 1_000_000.0;
+
+/// English words ignored during tokenization.
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could", "did",
+    "do", "does", "for", "from", "had", "has", "have", "he", "her", "his", "i", "if", "in", "into",
+    "is", "it", "its", "may", "me", "might", "must", "my", "no", "not", "of", "on", "or", "our",
+    "she", "should", "so", "than", "that", "the", "their", "them", "then", "there", "these",
+    "they", "this", "those", "to", "us", "was", "we", "were", "what", "when", "where", "which",
+    "who", "will", "with", "would", "you", "your",
+];
+
+static INDEX: LazyLock<SearchIndex> = LazyLock::new(|| SearchIndex::build(crate::corpus::corpus()));
+
+/// Options controlling a guideline search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// Maximum number of hits to return.
+    pub limit: usize,
+    /// Optional section slug to restrict the search to.
+    pub topic: Option<String>,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_LIMIT,
+            topic: None,
+        }
+    }
+}
+
+/// One ranked guideline match from [`search`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hit<'a> {
+    /// Matched guideline, borrowed from the searched corpus.
+    pub guideline: &'a Guideline,
+    /// Relevance score; higher scores rank first.
+    pub score: f64,
+}
+
+/// Search `corpus` for guidelines matching `query`, best first.
+///
+/// Matching ignores case and applies a simple suffix stemmer to both the query
+/// and the indexed fields. A match in the id or title weighs more than a match
+/// in `<why>`, which weighs more than a match in the body. Ties break by
+/// upstream corpus order. A query word equal to a guideline id, with or without
+/// the `M-` prefix, puts that guideline first.
+///
+/// # Examples
+///
+/// ```
+/// use ms_rust_cli::corpus::corpus;
+/// use ms_rust_cli::search::{SearchOptions, search};
+///
+/// let hits = search(corpus(), "unsafe", &SearchOptions::default());
+/// assert_eq!(
+///     hits.first().map(|hit| hit.guideline.id.as_str()),
+///     Some("M-UNSAFE")
+/// );
+/// ```
+#[must_use]
+pub fn search<'a>(corpus: &'a Corpus, query: &str, options: &SearchOptions) -> Vec<Hit<'a>> {
+    let local_index =
+        (!std::ptr::eq(corpus, crate::corpus::corpus())).then(|| SearchIndex::build(corpus));
+    let index = local_index.as_ref().unwrap_or(&INDEX);
+
+    let terms = query_terms(query);
+    let exact_ids = exact_id_matches(query);
+    let wanted_topic = options
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_lowercase)
+        .filter(|topic| !topic.is_empty());
+
+    let mut hits: Vec<(usize, &Guideline, f64)> = Vec::new();
+    let mut doc_index = 0;
+    for section in corpus.sections() {
+        let slug = section.slug();
+        let section_matches = wanted_topic.as_deref().is_none_or(|wanted| {
+            slug == wanted || slug.strip_suffix("-guidelines") == Some(wanted)
+        });
+        for guideline in &section.guidelines {
+            let order = doc_index;
+            let entry = index.entries.get(doc_index);
+            doc_index += 1;
+            if !section_matches {
+                continue;
+            }
+            let Some(entry) = entry else {
+                continue;
+            };
+            let mut score: f64 = terms.iter().map(|term| entry.score(term)).sum();
+            if exact_ids.contains(&guideline.id) {
+                score += EXACT_ID_BONUS;
+            }
+            if score > 0.0 {
+                hits.push((order, guideline, score));
+            }
+        }
+    }
+
+    hits.sort_by(|left, right| {
+        right
+            .2
+            .total_cmp(&left.2)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    hits.truncate(options.limit);
+    hits.into_iter()
+        .map(|(_, guideline, score)| Hit { guideline, score })
+        .collect()
+}
+
+/// Precomputed term counts for every guideline in a corpus.
+#[derive(Debug)]
+struct SearchIndex {
+    /// Indexed guidelines in upstream order.
+    entries: Vec<IndexedGuideline>,
+}
+
+impl SearchIndex {
+    /// Build an index from `corpus`.
+    fn build(corpus: &Corpus) -> Self {
+        let entries = corpus
+            .guidelines()
+            .map(IndexedGuideline::from_guideline)
+            .collect();
+        Self { entries }
+    }
+}
+
+/// Term counts for one guideline, split by field.
+#[derive(Debug)]
+struct IndexedGuideline {
+    /// Term counts from the guideline id.
+    id: HashMap<String, usize>,
+    /// Term counts from the guideline title.
+    title: HashMap<String, usize>,
+    /// Term counts from the `<why>` text.
+    why: HashMap<String, usize>,
+    /// Term counts from the body.
+    body: HashMap<String, usize>,
+}
+
+impl IndexedGuideline {
+    /// Index one guideline.
+    fn from_guideline(guideline: &Guideline) -> Self {
+        Self {
+            id: term_counts(guideline.id.as_str()),
+            title: term_counts(&guideline.title),
+            why: term_counts(&guideline.why),
+            body: term_counts(&guideline.body),
+        }
+    }
+
+    /// Return the weighted score for one query term.
+    fn score(&self, term: &str) -> f64 {
+        field_score(&self.id, term, ID_WEIGHT)
+            + field_score(&self.title, term, TITLE_WEIGHT)
+            + field_score(&self.why, term, WHY_WEIGHT)
+            + field_score(&self.body, term, BODY_WEIGHT)
+    }
+}
+
+/// Score one term in one field with saturated term frequency.
+fn field_score(field: &HashMap<String, usize>, term: &str, weight: f64) -> f64 {
+    field
+        .get(term)
+        .map_or(0.0, |&count| weight * saturated_tf(count))
+}
+
+/// Saturate term frequency so repeated body matches stay below field weights.
+fn saturated_tf(count: usize) -> f64 {
+    let count = count_as_f64(count);
+    count * (K1 + 1.0) / (count + K1)
+}
+
+/// Convert a term count to `f64` without a lossy cast lint.
+fn count_as_f64(count: usize) -> f64 {
+    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// Count stemmed terms in `text`.
+fn term_counts(text: &str) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for term in tokenize(text) {
+        *counts.entry(term).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Tokenize, filter, and stem `text`.
+fn tokenize(text: &str) -> Vec<String> {
+    let lowered = text.to_lowercase();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in lowered.chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            push_token(&mut tokens, &current);
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        push_token(&mut tokens, &current);
+    }
+    tokens
+}
+
+/// Filter one raw token and append its stem.
+fn push_token(tokens: &mut Vec<String>, raw: &str) {
+    if raw.chars().count() < 2 || STOP_WORDS.contains(&raw) {
+        return;
+    }
+    tokens.push(stem(raw));
+}
+
+/// Return unique stemmed query terms in first-seen order.
+fn query_terms(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut terms = Vec::new();
+    for term in tokenize(query) {
+        if seen.insert(term.clone()) {
+            terms.push(term);
+        }
+    }
+    terms
+}
+
+/// Return every guideline id named by an exact query word.
+fn exact_id_matches(query: &str) -> HashSet<GuidelineId> {
+    query
+        .split_whitespace()
+        .map(|word| word.trim_matches(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-')))
+        .filter(|word| !word.is_empty())
+        .filter_map(GuidelineId::parse)
+        .collect()
+}
+
+/// Strip simple English plural, `ing`, and `ed` suffixes.
+fn stem(token: &str) -> String {
+    let mut stem = token;
+    if stem.ends_with("ies") && stem.len() > 4 {
+        let mut result = String::with_capacity(stem.len());
+        result.push_str(&stem[..stem.len() - 3]);
+        result.push('y');
+        return result;
+    }
+    if stem.ends_with("sses")
+        || stem.ends_with("xes")
+        || stem.ends_with("zes")
+        || stem.ends_with("ches")
+        || stem.ends_with("shes")
+    {
+        stem = &stem[..stem.len() - 2];
+    } else if stem.ends_with('s') && !stem.ends_with("ss") && stem.len() > 3 {
+        stem = &stem[..stem.len() - 1];
+    }
+    if let Some(base) = stem.strip_suffix("ing")
+        && base.len() > 2
+    {
+        return base.to_owned();
+    }
+    if let Some(base) = stem.strip_suffix("ed")
+        && base.len() > 2
+    {
+        return base.to_owned();
+    }
+    stem.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SearchOptions, search, stem, tokenize};
+    use crate::corpus::Corpus;
+
+    #[test]
+    fn tokenizer_lowercases_stems_and_drops_stop_words() {
+        assert_eq!(
+            tokenize("Panics, errors and HANDLING the libraries"),
+            ["panic", "error", "handl", "library"]
+        );
+        assert!(tokenize("the and of").is_empty());
+    }
+
+    #[test]
+    fn stemmer_handles_simple_plurals_and_verb_suffixes() {
+        assert_eq!(stem("panics"), "panic");
+        assert_eq!(stem("libraries"), "library");
+        assert_eq!(stem("boxes"), "box");
+        assert_eq!(stem("classes"), "class");
+        assert_eq!(stem("handling"), "handl");
+        assert_eq!(stem("handled"), "handl");
+    }
+
+    #[test]
+    fn search_weights_title_above_why_above_body() {
+        let parsed = Corpus::parse(
+            "\
+# Test
+
+---
+
+# Section
+
+## Body rule (M-BODY) { #M-BODY }
+
+<why>unrelated reason</why>
+
+Body mentions gadget gadget gadget gadget gadget.
+
+## Why rule (M-WHY) { #M-WHY }
+
+<why>gadget gadget gadget gadget gadget reason</why>
+
+Body mentions nothing.
+
+## Title gadget (M-TITLE) { #M-TITLE }
+
+<why>unrelated reason</why>
+
+Body mentions nothing.
+
+## Unrelated id title (M-GADGET-EXTRA) { #M-GADGET-EXTRA }
+
+<why>unrelated reason</why>
+
+Body mentions nothing.
+",
+        );
+        let hits = search(&parsed, "gadget", &SearchOptions::default());
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.guideline.id.as_str()).collect();
+        assert_eq!(ids, ["M-GADGET-EXTRA", "M-TITLE", "M-WHY", "M-BODY"]);
+    }
+
+    #[test]
+    fn search_ties_keep_upstream_order_and_respect_limit() {
+        let parsed = Corpus::parse(
+            "\
+# Test
+
+---
+
+# Section
+
+## Shared rule (M-FIRST) { #M-FIRST }
+
+<why>same reason</why>
+
+Same body text.
+
+## Shared rule (M-SECOND) { #M-SECOND }
+
+<why>same reason</why>
+
+Same body text.
+",
+        );
+        let all = search(&parsed, "shared", &SearchOptions::default());
+        let ids: Vec<&str> = all.iter().map(|hit| hit.guideline.id.as_str()).collect();
+        assert_eq!(ids, ["M-FIRST", "M-SECOND"]);
+
+        let limited = search(
+            &parsed,
+            "shared",
+            &SearchOptions {
+                limit: 1,
+                topic: None,
+            },
+        );
+        let limited_ids: Vec<&str> = limited
+            .iter()
+            .map(|hit| hit.guideline.id.as_str())
+            .collect();
+        assert_eq!(limited_ids, ["M-FIRST"]);
+    }
+
+    #[test]
+    fn search_topic_limits_candidates_and_exact_id_ranks_first() {
+        let parsed = Corpus::parse(
+            "\
+# Test
+
+---
+
+# Alpha
+
+## First rule (M-FIRST) { #M-FIRST }
+
+<why>shared reason</why>
+
+Shared body.
+
+# Beta
+
+## Second rule (M-SECOND) { #M-SECOND }
+
+<why>shared reason</why>
+
+Shared body.
+",
+        );
+        let hits = search(
+            &parsed,
+            "shared",
+            &SearchOptions {
+                limit: 10,
+                topic: Some("beta".to_owned()),
+            },
+        );
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.guideline.id.as_str()).collect();
+        assert_eq!(ids, ["M-SECOND"]);
+
+        let exact = search(&parsed, "m-first shared", &SearchOptions::default());
+        let exact_ids: Vec<&str> = exact.iter().map(|hit| hit.guideline.id.as_str()).collect();
+        assert_eq!(exact_ids, ["M-FIRST", "M-SECOND"]);
+    }
+}

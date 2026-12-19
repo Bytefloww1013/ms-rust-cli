@@ -18,6 +18,9 @@ enum ErrorKind {
         scope: NotFoundScope,
         suggestions: Vec<String>,
     },
+    NoHits {
+        query: String,
+    },
     Serialize(serde_json::Error),
 }
 
@@ -55,6 +58,16 @@ impl CliError {
         }
     }
 
+    /// Create a one-line error when a search query matches nothing.
+    pub(crate) fn no_hits(query: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::NoHits {
+                query: query.into(),
+            },
+            backtrace: Backtrace::capture(),
+        }
+    }
+
     /// Return `true` when a guideline id or topic slug matched nothing.
     #[must_use]
     pub fn is_not_found(&self) -> bool {
@@ -66,7 +79,7 @@ impl CliError {
     pub fn suggestions(&self) -> &[String] {
         match &self.kind {
             ErrorKind::NotFound { suggestions, .. } => suggestions,
-            ErrorKind::Serialize(_) => &[],
+            ErrorKind::NoHits { .. } | ErrorKind::Serialize(_) => &[],
         }
     }
 
@@ -74,7 +87,7 @@ impl CliError {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match &self.kind {
-            ErrorKind::NotFound { .. } | ErrorKind::Serialize(_) => 1,
+            ErrorKind::NotFound { .. } | ErrorKind::NoHits { .. } | ErrorKind::Serialize(_) => 1,
         }
     }
 }
@@ -104,6 +117,9 @@ impl fmt::Display for CliError {
                     }
                 }
             },
+            ErrorKind::NoHits { query } => {
+                return write!(f, "no guidelines match: {query}");
+            }
             ErrorKind::Serialize(error) => {
                 write!(f, "cannot render JSON output: {error}")?;
             }

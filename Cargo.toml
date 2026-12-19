@@ -24,11 +24,6 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-[lints.cargo]
-# clap and serde_json are required by the next issue's commands. Adding them
-# now keeps later changes from touching Cargo.lock.
-unused_dependencies = "allow"
-
 [lints.rust]
 ambiguous_negative_literals = "warn"
 missing_debug_implementations = "warn"

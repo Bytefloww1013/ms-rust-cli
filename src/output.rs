@@ -1,0 +1,143 @@
+//! Rendering of command results as plain Markdown or JSON.
+
+use serde::Serialize;
+
+use crate::error::CliError;
+
+/// One section entry returned by `msrust topics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TopicEntry {
+    /// Lowercase hyphen-separated section slug.
+    pub slug: String,
+    /// Section title from the guidelines text.
+    pub title: String,
+    /// Number of guidelines in the section.
+    pub count: usize,
+}
+
+/// One guideline entry returned by `msrust list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListEntry {
+    /// Normalized guideline id, such as `M-APP-ERROR`.
+    pub id: String,
+    /// Guideline title from the heading.
+    pub title: String,
+    /// Slug of the section that contains the guideline.
+    pub section: String,
+    /// Text inside the guideline's `<why>` tag.
+    pub why: String,
+}
+
+/// One guideline entry returned by `msrust show`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShowEntry {
+    /// Normalized guideline id, such as `M-APP-ERROR`.
+    pub id: String,
+    /// Guideline title from the heading.
+    pub title: String,
+    /// Slug of the section that contains the guideline.
+    pub section: String,
+    /// Text inside the guideline's `<why>` tag.
+    pub why: String,
+    /// Text inside the optional `<version>` tag.
+    pub version: Option<String>,
+    /// Guideline Markdown body after the metadata tags.
+    pub body: String,
+}
+
+/// A command result rendered as Markdown text or one JSON document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    /// Sections listed by `msrust topics`.
+    Topics(Vec<TopicEntry>),
+    /// Guideline summaries listed by `msrust list`.
+    List(Vec<ListEntry>),
+    /// Full guidelines printed by `msrust show`.
+    Show(Vec<ShowEntry>),
+}
+
+impl Output {
+    /// Render the command result as Markdown text or one JSON document.
+    ///
+    /// JSON output is one pretty-printed array. Text output is plain Markdown
+    /// with no color codes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the result cannot be serialized as JSON.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ms_rust_cli::output::Output;
+    ///
+    /// let output = Output::List(Vec::new());
+    /// assert_eq!(output.render(true).expect("JSON renders"), "[]");
+    /// assert_eq!(output.render(false).expect("text renders"), "");
+    /// ```
+    pub fn render(&self, json: bool) -> Result<String, CliError> {
+        if json {
+            let rendered = match self {
+                Self::Topics(entries) => serde_json::to_string_pretty(entries)?,
+                Self::List(entries) => serde_json::to_string_pretty(entries)?,
+                Self::Show(entries) => serde_json::to_string_pretty(entries)?,
+            };
+            Ok(rendered)
+        } else {
+            Ok(match self {
+                Self::Topics(entries) => render_topics(entries),
+                Self::List(entries) => render_list(entries),
+                Self::Show(entries) => render_show(entries),
+            })
+        }
+    }
+}
+
+fn render_topics(entries: &[TopicEntry]) -> String {
+    let mut lines = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let noun = if entry.count == 1 {
+            "guideline"
+        } else {
+            "guidelines"
+        };
+        lines.push(format!(
+            "- `{}`: {} ({} {noun})",
+            entry.slug, entry.title, entry.count
+        ));
+    }
+    lines.join("\n")
+}
+
+fn render_list(entries: &[ListEntry]) -> String {
+    entries
+        .iter()
+        .map(|entry| format!("- `{}` {}: {}", entry.id, entry.title, entry.why))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_show(entries: &[ShowEntry]) -> String {
+    entries
+        .iter()
+        .map(render_show_entry)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn render_show_entry(entry: &ShowEntry) -> String {
+    let mut rendered = format!(
+        "## {} ({}) {{ #{} }}\n\n<why>{}</why>",
+        entry.title, entry.id, entry.id, entry.why
+    );
+    if let Some(version) = &entry.version {
+        rendered.push_str("\n\n<version>");
+        rendered.push_str(version);
+        rendered.push_str("</version>");
+    }
+    if !entry.body.is_empty() {
+        rendered.push_str("\n\n");
+        rendered.push_str(&entry.body);
+    }
+    rendered
+}

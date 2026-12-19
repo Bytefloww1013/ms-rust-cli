@@ -169,6 +169,15 @@ mod tests {
     }
 
     #[test]
+    fn suggestions_rank_substring_matches_before_fuzzy_names() {
+        let ranked = suggestions(corpus(), "resil");
+        assert_eq!(
+            ranked.first().map(String::as_str),
+            Some("libraries-resilience-guidelines")
+        );
+    }
+
+    #[test]
     fn suggestions_keep_known_typo_rankings() {
         assert_eq!(
             suggestions(corpus(), "M-APP-EROR")

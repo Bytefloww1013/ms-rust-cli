@@ -21,7 +21,7 @@ fn main() -> ExitCode {
 
     match result.and_then(|output| output.render(json)) {
         Ok(rendered) if !json && rendered.is_empty() => {
-            eprintln!("{}", empty_output_note(&command));
+            write_stderr(&empty_output_note(&command));
             ExitCode::SUCCESS
         }
         Ok(rendered) => write_output(&rendered),
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
 
 fn empty_output_note(command: &Command) -> String {
     match command {
-        Command::Topics(_) => "no guidelines found".to_owned(),
+        Command::Topics(_) => "no sections found".to_owned(),
         Command::List(args) => args.topic.as_deref().map_or_else(
             || "no guidelines found".to_owned(),
             |topic| format!("no guidelines in topic {topic}"),
@@ -49,7 +49,7 @@ fn write_output(rendered: &str) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("failed to write output: {error}");
+            write_stderr(&format!("failed to write output: {error}"));
             ExitCode::from(1)
         }
     }
@@ -61,8 +61,17 @@ fn write_stdout(rendered: &str) -> io::Result<()> {
     stdout.flush()
 }
 
+/// Writes one line to stderr and ignores a closed or full stream.
+///
+/// `eprintln!` panics when stderr is gone, which would replace the intended
+/// exit code with a panic code.
+fn write_stderr(message: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ignored = writeln!(stderr, "{message}").and_then(|()| stderr.flush());
+}
+
 fn report_error(error: &CliError) -> ExitCode {
-    eprintln!("{error}");
+    write_stderr(&error.to_string());
     ExitCode::from(error.exit_code())
 }
 

@@ -22,8 +22,6 @@ const WHY_WEIGHT: f64 = 3.0;
 const BODY_WEIGHT: f64 = 1.0;
 /// Term frequency saturation constant.
 const K1: f64 = 1.2;
-/// Score added when a query word matches a guideline id exactly.
-const EXACT_ID_BONUS: f64 = 1_000_000.0;
 
 /// English words ignored during tokenization.
 const STOP_WORDS: &[&str] = &[
@@ -69,8 +67,10 @@ pub struct Hit<'a> {
 /// Matching ignores case and applies a simple suffix stemmer to both the query
 /// and the indexed fields. A match in the id or title weighs more than a match
 /// in `<why>`, which weighs more than a match in the body. Ties break by
-/// upstream corpus order. A query word equal to a guideline id, with or without
-/// the `M-` prefix, puts that guideline first.
+/// upstream corpus order. A query word equal to a guideline id puts that
+/// guideline first, ahead of relevance order: words starting with `M-`, words
+/// containing a hyphen, and the only word of a single-word query are matched as
+/// ids, with or without the `M-` prefix.
 ///
 /// # Examples
 ///
@@ -99,7 +99,7 @@ pub fn search<'a>(corpus: &'a Corpus, query: &str, options: &SearchOptions) -> V
         .map(str::to_lowercase)
         .filter(|topic| !topic.is_empty());
 
-    let mut hits: Vec<(usize, &Guideline, f64)> = Vec::new();
+    let mut hits: Vec<(usize, &Guideline, f64, bool)> = Vec::new();
     let mut doc_index = 0;
     for section in corpus.sections() {
         let slug = section.slug();
@@ -116,28 +116,27 @@ pub fn search<'a>(corpus: &'a Corpus, query: &str, options: &SearchOptions) -> V
             let Some(entry) = entry else {
                 continue;
             };
-            let mut score: f64 = terms
+            let score: f64 = terms
                 .iter()
                 .map(|term| entry.score(term) * index.idf(term))
                 .sum();
-            if exact_ids.contains(&guideline.id) {
-                score += EXACT_ID_BONUS;
-            }
-            if score > 0.0 {
-                hits.push((order, guideline, score));
+            let is_exact = exact_ids.contains(&guideline.id);
+            if is_exact || score > 0.0 {
+                hits.push((order, guideline, score, is_exact));
             }
         }
     }
 
     hits.sort_by(|left, right| {
         right
-            .2
-            .total_cmp(&left.2)
+            .3
+            .cmp(&left.3)
+            .then_with(|| right.2.total_cmp(&left.2))
             .then_with(|| left.0.cmp(&right.0))
     });
     hits.truncate(options.limit);
     hits.into_iter()
-        .map(|(_, guideline, score)| Hit { guideline, score })
+        .map(|(_, guideline, score, _)| Hit { guideline, score })
         .collect()
 }
 
@@ -290,11 +289,26 @@ fn query_terms(query: &str) -> Vec<String> {
 }
 
 /// Return every guideline id named by an exact query word.
+///
+/// A bare word without `M-` or a hyphen counts only when it is the sole word
+/// of the query, so ids such as `unsafe` do not pin a guideline above stronger
+/// multi-word matches.
 fn exact_id_matches(query: &str) -> HashSet<GuidelineId> {
-    query
+    let words: Vec<&str> = query
         .split_whitespace()
         .map(|word| word.trim_matches(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-')))
         .filter(|word| !word.is_empty())
+        .collect();
+    let single_word = words.len() == 1;
+    words
+        .into_iter()
+        .filter(|word| {
+            single_word
+                || word.contains('-')
+                || word
+                    .get(..2)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("m-"))
+        })
         .filter_map(GuidelineId::parse)
         .collect()
 }

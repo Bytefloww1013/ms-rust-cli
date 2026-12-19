@@ -128,6 +128,38 @@ fn exact_id_query_word_ranks_first_with_or_without_prefix() {
 }
 
 #[test]
+fn exact_id_priority_does_not_change_relevance_score() {
+    let exact = search(corpus(), "M-APP-ERROR", &SearchOptions::default());
+    assert_eq!(
+        exact.first().map(|hit| hit.guideline.id.as_str()),
+        Some("M-APP-ERROR")
+    );
+    let plain = search(corpus(), "app error", &SearchOptions::default());
+    let exact_score = exact
+        .iter()
+        .find(|hit| hit.guideline.id.as_str() == "M-APP-ERROR")
+        .map(|hit| hit.score);
+    let plain_score = plain
+        .iter()
+        .find(|hit| hit.guideline.id.as_str() == "M-APP-ERROR")
+        .map(|hit| hit.score);
+    assert_eq!(exact_score, plain_score);
+}
+
+#[test]
+fn bare_id_words_do_not_pin_multiword_queries() {
+    let hits = search(
+        corpus(),
+        "unsafe ffi translates business logic",
+        &SearchOptions::default(),
+    );
+    assert_eq!(
+        hits.first().map(|hit| hit.guideline.id.as_str()),
+        Some("M-FFI-TRANSLATES")
+    );
+}
+
+#[test]
 fn search_options_limit_and_topic_scope_results() {
     let limited = search(
         corpus(),

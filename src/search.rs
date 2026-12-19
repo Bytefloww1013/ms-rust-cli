@@ -12,15 +12,21 @@ use crate::corpus::{Corpus, Guideline, GuidelineId};
 /// Default maximum number of search hits.
 pub const DEFAULT_LIMIT: usize = 10;
 
-/// Weight for a match in a guideline id.
+// Field weights and BM25 saturation are tuned so repeated matches in a weaker
+// field cannot outrank a single match in a stronger one. `saturated_tf` rises
+// toward `K1 + 1.0 = 2.2` as a term count grows, so each field's contribution
+// for one term is capped at `weight * 2.2`: title 17.6, why 6.6, body 2.2.
+// `TITLE_WEIGHT (8.0) > WHY_WEIGHT * 2.2 (6.6)` and
+// `WHY_WEIGHT (3.0) > BODY_WEIGHT * 2.2 (2.2)` prevent repeated body or `<why>`
+// hits from outranking a single title match. If `K1` rises above
+// `TITLE_WEIGHT / WHY_WEIGHT - 1.0` (~1.67) or either weight drops, retune the
+// weights to keep those inequalities; `ID_WEIGHT (10.0) > TITLE_WEIGHT (8.0)`
+// keeps one id match ahead of one title match. `K1 = 1.2` is the standard BM25
+// saturation value and damps long repetition without hiding a match.
 const ID_WEIGHT: f64 = 10.0;
-/// Weight for a match in a guideline title.
 const TITLE_WEIGHT: f64 = 8.0;
-/// Weight for a match in a guideline `<why>` text.
 const WHY_WEIGHT: f64 = 3.0;
-/// Weight for a match in a guideline body.
 const BODY_WEIGHT: f64 = 1.0;
-/// Term frequency saturation constant.
 const K1: f64 = 1.2;
 
 /// English words ignored during tokenization.

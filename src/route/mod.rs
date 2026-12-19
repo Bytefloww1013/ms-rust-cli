@@ -30,11 +30,12 @@ const TASK_SCORE_RATIO: f64 = 0.4;
 /// Minimum absolute search score required to keep a task hit.
 ///
 /// In this 90-guideline corpus a single body match scores at most about 4.1
-/// (`BODY_WEIGHT * idf(df=1)`), whereas a single `<why>` match starts near 8.4
-/// and repeated body hits on rare terms (`miri`, `ohno`, `tracing`, `mock`,
-/// `clippy`) score 6.08 to 6.59. Setting the floor at `6.0` drops body-only
-/// noise such as `"add a CLI flag"` (`M-TEST-UTIL` at 4.94, `M-LOG-NOT-PRINT`
-/// at 4.11) while keeping those rare-term matches.
+/// (`BODY_WEIGHT * idf(df=1)`), and repeated body hits on rare terms (`miri`,
+/// `ohno`, `tracing`, `mock`, `clippy`) score 6.08 to 6.59. A single `<why>`
+/// match clears `6.0` only for a word in at most 11 guidelines, and a single
+/// title match only for a word in at most 42. Setting the floor at `6.0` drops
+/// body-only noise such as `"add a CLI flag"` (`M-TEST-UTIL` at 4.94,
+/// `M-LOG-NOT-PRINT` at 4.11) while keeping those rare-term matches.
 const TASK_MIN_SCORE: f64 = 6.0;
 
 /// Generic task verbs and filler ignored only when routing task text.

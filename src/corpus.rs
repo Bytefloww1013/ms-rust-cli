@@ -196,13 +196,42 @@ impl Corpus {
 }
 
 /// A code fence delimiter in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Fence {
     marker: char,
     length: usize,
 }
 
+/// Tracks an open Markdown code fence across lines.
+#[derive(Debug, Default)]
+struct FenceState {
+    open: Option<Fence>,
+}
+
+impl FenceState {
+    /// Update the fence state for `line`.
+    ///
+    /// Returns `true` when the line starts or closes a fence or belongs to
+    /// the fenced block.
+    fn is_fenced(&mut self, line: &str) -> bool {
+        if let Some(open) = self.open {
+            if closes_fence(&open, line) {
+                self.open = None;
+            }
+            return true;
+        }
+        if let Some(open) = opening_fence(line) {
+            self.open = Some(open);
+            return true;
+        }
+        false
+    }
+}
+
 /// Parse a Markdown code fence delimiter, including one inside a blockquote.
-fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
+///
+/// Returns the marker character, marker length, and text after the marker.
+fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
     let mut rest = line.trim();
     while let Some(after) = rest.strip_prefix('>') {
         rest = after.trim_start();
@@ -215,15 +244,26 @@ fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
     if length < 3 {
         return None;
     }
-    let trailing = rest[length..].trim().is_empty();
-    Some((marker, length, trailing))
+    Some((marker, length, &rest[length..]))
+}
+
+/// Parse a Markdown opening code fence delimiter.
+fn opening_fence(line: &str) -> Option<Fence> {
+    let (marker, length, info) = fence_marker(line)?;
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some(Fence { marker, length })
 }
 
 /// Return true when `line` closes the open fence.
 fn closes_fence(open: &Fence, line: &str) -> bool {
     matches!(
         fence_marker(line),
-        Some((marker, length, true)) if marker == open.marker && length >= open.length
+        Some((marker, length, trailing))
+            if marker == open.marker
+                && length >= open.length
+                && trailing.trim().is_empty()
     )
 }
 
@@ -231,21 +271,11 @@ fn closes_fence(open: &Fence, line: &str) -> bool {
 fn split_sections<'a>(lines: &[&'a str]) -> Vec<(String, Vec<&'a str>)> {
     let mut sections = Vec::new();
     let mut current: Option<(String, Vec<&'a str>)> = None;
-    let mut fence: Option<Fence> = None;
+    let mut fence = FenceState::default();
     let mut preamble = true;
 
     for &line in lines {
-        if let Some(open) = fence.as_ref() {
-            if closes_fence(open, line) {
-                fence = None;
-            }
-            if let Some((_, block)) = current.as_mut() {
-                block.push(line);
-            }
-            continue;
-        }
-        if let Some((marker, length, _)) = fence_marker(line) {
-            fence = Some(Fence { marker, length });
+        if fence.is_fenced(line) {
             if let Some((_, block)) = current.as_mut() {
                 block.push(line);
             }
@@ -284,17 +314,10 @@ fn split_sections<'a>(lines: &[&'a str]) -> Vec<(String, Vec<&'a str>)> {
 /// Parse one section block into its title and guideline records.
 fn parse_section(title: &str, lines: &[&str]) -> Section {
     let mut starts: Vec<(usize, String, GuidelineId)> = Vec::new();
-    let mut fence: Option<Fence> = None;
+    let mut fence = FenceState::default();
 
     for (idx, &line) in lines.iter().enumerate() {
-        if let Some(open) = fence.as_ref() {
-            if closes_fence(open, line) {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some((marker, length, _)) = fence_marker(line) {
-            fence = Some(Fence { marker, length });
+        if fence.is_fenced(line) {
             continue;
         }
         if let Some((guideline_title, id)) = parse_heading(line) {

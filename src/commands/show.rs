@@ -16,10 +16,12 @@ pub fn run(args: &ShowArgs, corpus: &Corpus) -> Result<Output, CliError> {
     let mut entries = Vec::new();
     for target in &args.targets {
         if let Some(guideline) = corpus.guideline(target) {
-            entries.push(entry(corpus, guideline));
+            let section = section_slug(corpus, &guideline.section);
+            entries.push(entry(guideline, &section));
         } else if let Some(section) = section_by_slug(corpus, target) {
+            let slug = section.slug();
             for guideline in &section.guidelines {
-                entries.push(entry(corpus, guideline));
+                entries.push(entry(guideline, &slug));
             }
         } else {
             return Err(not_found(corpus, target));
@@ -28,11 +30,11 @@ pub fn run(args: &ShowArgs, corpus: &Corpus) -> Result<Output, CliError> {
     Ok(Output::Show(entries))
 }
 
-fn entry(corpus: &Corpus, guideline: &Guideline) -> ShowEntry {
+fn entry(guideline: &Guideline, section: &str) -> ShowEntry {
     ShowEntry {
         id: guideline.id.as_str().to_owned(),
         title: guideline.title.clone(),
-        section: section_slug(corpus, &guideline.section),
+        section: section.to_owned(),
         why: guideline.why.clone(),
         version: guideline.version.clone(),
         body: guideline.body.clone(),
@@ -45,5 +47,5 @@ fn section_slug(corpus: &Corpus, title: &str) -> String {
         .iter()
         .find(|section| section.title == title)
         .map(Section::slug)
-        .unwrap_or_default()
+        .expect("guideline section exists in corpus")
 }

@@ -11,9 +11,6 @@ const BLOCK_COMMANDS: &[&str] = &[
     "agents", "info", "list", "route", "search", "show", "topics",
 ];
 
-/// Temporary allowlist for the `route` subcommand added by issue 4.
-const PENDING_BLOCK_COMMANDS: &[&str] = &["route"];
-
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_msrust"))
         .args(args)
@@ -91,7 +88,7 @@ fn agents_prints_the_block_with_every_required_instruction() {
 }
 
 #[test]
-fn block_names_only_real_subcommands_except_pending_ones() {
+fn block_names_only_real_subcommands() {
     let output = run(&["agents"]);
     assert_eq!(output.status.code(), Some(0));
     let block = stdout(&output);
@@ -115,9 +112,6 @@ fn block_names_only_real_subcommands_except_pending_ones() {
         );
     }
     for command in BLOCK_COMMANDS {
-        if PENDING_BLOCK_COMMANDS.contains(command) {
-            continue;
-        }
         assert!(
             real.contains(*command),
             "block names unknown subcommand {command}"

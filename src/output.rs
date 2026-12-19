@@ -3,6 +3,7 @@
 use serde::Serialize;
 
 use crate::error::CliError;
+use crate::route::RouteEntry;
 
 /// One section entry returned by `msrust topics`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -96,6 +97,8 @@ pub enum Output {
     Info(InfoEntry),
     /// License text printed by `msrust info --license`.
     License(String),
+    /// Ordered guidelines selected by `msrust route`.
+    Route(Vec<RouteEntry>),
 }
 
 impl Output {
@@ -131,6 +134,7 @@ impl Output {
                 }
                 Self::Info(entry) => serde_json::to_string_pretty(entry)?,
                 Self::License(text) => serde_json::to_string_pretty(text)?,
+                Self::Route(entries) => serde_json::to_string_pretty(&route_json(entries))?,
             };
             Ok(rendered)
         } else {
@@ -143,9 +147,95 @@ impl Output {
                 Self::Written(path) => format!("Wrote agent instructions to {path}"),
                 Self::Info(entry) => render_info(entry),
                 Self::License(text) => text.clone(),
+                Self::Route(entries) => render_route(entries),
             })
         }
     }
+}
+
+#[derive(Serialize)]
+struct RouteJson<'a> {
+    selected: Vec<RouteSelectedJson<'a>>,
+    baseline: Vec<RouteBaselineJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct RouteSelectedJson<'a> {
+    id: &'a str,
+    title: &'a str,
+    why: &'a str,
+    section: &'a str,
+    reasons: &'a [String],
+}
+
+#[derive(Serialize)]
+struct RouteBaselineJson<'a> {
+    id: &'a str,
+    title: &'a str,
+    why: &'a str,
+    section: &'a str,
+}
+
+fn route_json(entries: &[RouteEntry]) -> RouteJson<'_> {
+    let mut selected = Vec::new();
+    let mut baseline = Vec::new();
+    for entry in entries {
+        if entry.baseline {
+            baseline.push(RouteBaselineJson {
+                id: &entry.id,
+                title: &entry.title,
+                why: &entry.why,
+                section: &entry.section,
+            });
+        } else {
+            selected.push(RouteSelectedJson {
+                id: &entry.id,
+                title: &entry.title,
+                why: &entry.why,
+                section: &entry.section,
+                reasons: &entry.reasons,
+            });
+        }
+    }
+    RouteJson { selected, baseline }
+}
+
+fn render_route(entries: &[RouteEntry]) -> String {
+    let selected = entries
+        .iter()
+        .filter(|entry| !entry.baseline)
+        .collect::<Vec<_>>();
+    let baseline = entries
+        .iter()
+        .filter(|entry| entry.baseline)
+        .collect::<Vec<_>>();
+
+    let mut selected_block = String::from("## Selected");
+    if !selected.is_empty() {
+        selected_block.push_str("\n\n");
+        let mut lines = Vec::new();
+        for entry in selected {
+            lines.push(format!("- `{}` {}: {}", entry.id, entry.title, entry.why));
+            for reason in &entry.reasons {
+                lines.push(format!("  - {reason}"));
+            }
+        }
+        selected_block.push_str(&lines.join("\n"));
+    }
+
+    let mut baseline_block = String::from("## Baseline");
+    if !baseline.is_empty() {
+        baseline_block.push_str("\n\n");
+        let lines = baseline
+            .iter()
+            .map(|entry| format!("- `{}` {}", entry.id, entry.title))
+            .collect::<Vec<_>>();
+        baseline_block.push_str(&lines.join("\n"));
+    }
+
+    format!(
+        "{selected_block}\n\n{baseline_block}\n\nRun `msrust show <ID>` to read a guideline in full."
+    )
 }
 
 fn render_info(entry: &InfoEntry) -> String {

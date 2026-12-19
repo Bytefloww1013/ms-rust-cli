@@ -5,7 +5,7 @@ use clap::{CommandFactory, Parser};
 use ms_rust_cli::cli::{Cli, Command};
 use ms_rust_cli::commands::agents;
 use ms_rust_cli::commands::info;
-use ms_rust_cli::commands::{list, search, show, topics};
+use ms_rust_cli::commands::{list, route, search, show, topics};
 use ms_rust_cli::corpus::corpus;
 use ms_rust_cli::error::CliError;
 
@@ -28,6 +28,7 @@ fn main() -> ExitCode {
         Command::Search(args) => search::run(args, corpus()),
         Command::Agents(args) => agents::run(args),
         Command::Info(args) => info::run(args),
+        Command::Route(args) => route::run(args, corpus()),
     };
 
     match result.and_then(|output| output.render(json)) {
@@ -56,6 +57,7 @@ fn empty_output_note(command: &Command) -> String {
         Command::Search(_) => "no guidelines match".to_owned(),
         Command::Agents(_) => "no agent instructions found".to_owned(),
         Command::Info(_) => "no tool information found".to_owned(),
+        Command::Route(_) => "no guidelines found".to_owned(),
     }
 }
 

@@ -820,6 +820,46 @@ fn task_exact_id_with_stop_word_and_punctuation_still_matches() {
 }
 
 #[test]
+fn task_named_id_is_kept_below_the_relevance_floor() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "write integration tests per M-OOBE",
+        "--json",
+    ]));
+    let entries = selected(&doc);
+    assert!(
+        ids(entries).contains(&"M-OOBE"),
+        "selected: {:?}",
+        ids(entries)
+    );
+    assert_eq!(
+        reasons(find_entry(entries, "M-OOBE")),
+        ["task text matches: m-oobe"]
+    );
+}
+
+#[test]
+fn task_hyphenated_id_is_kept_beside_topic_hits() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "static-verification for unsafe code",
+        "--json",
+    ]));
+    let entries = selected(&doc);
+    let selected_ids = ids(entries);
+    assert!(
+        selected_ids.contains(&"M-STATIC-VERIFICATION"),
+        "selected: {selected_ids:?}"
+    );
+    assert!(
+        selected_ids.contains(&"M-UNSAFE"),
+        "selected: {selected_ids:?}"
+    );
+}
+
+#[test]
 fn task_matching_baseline_or_topic_guideline_keeps_entry_in_selected() {
     let doc = json_doc(&run(&["route", "--task", "magic values", "--json"]));
     assert_baseline(&doc);

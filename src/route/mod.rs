@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::corpus::Corpus;
 use crate::error::CliError;
-use crate::search::{SearchOptions, matched_query_words, search};
+use crate::search::{SearchOptions, exact_id_matches, matched_query_words, search};
 
 use rules::{RULES, Signal, Target};
 use signals::Manifest;
@@ -342,6 +342,10 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
 }
 
 /// Add reasons for ranked task search hits that clear the relevance floor.
+///
+/// A guideline id that the task names is always kept. Its id boost does not
+/// count toward the top score, so naming one id does not push a second named
+/// id or the topic hits below the floor.
 fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, Vec<String>>) {
     let query = filter_task_text(corpus, task);
     if query.is_empty() {
@@ -352,12 +356,17 @@ fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, V
         topic: None,
     };
     let hits = search(corpus, &query, &options);
-    let Some(top_score) = hits.iter().map(|hit| hit.score).reduce(f64::max) else {
-        return;
-    };
-    let floor = TASK_MIN_SCORE.max(top_score * TASK_SCORE_RATIO);
+    let named = exact_id_matches(&query);
+    let top_score = hits
+        .iter()
+        .filter(|hit| !named.contains(&hit.guideline.id))
+        .map(|hit| hit.score)
+        .reduce(f64::max);
+    let floor = top_score.map_or(TASK_MIN_SCORE, |top| {
+        TASK_MIN_SCORE.max(top * TASK_SCORE_RATIO)
+    });
     for hit in hits {
-        if hit.score < floor {
+        if !named.contains(&hit.guideline.id) && hit.score < floor {
             continue;
         }
         let words = matched_query_words(&query, hit.guideline);

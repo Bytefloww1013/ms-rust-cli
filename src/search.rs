@@ -381,7 +381,7 @@ mod tests {
             tokenize("Panics, errors and HANDLING the libraries"),
             ["panic", "error", "handl", "library"]
         );
-        assert!(tokenize("the and of").is_empty());
+        assert_eq!(tokenize("the and of"), [] as [String; 0]);
     }
 
     #[test]

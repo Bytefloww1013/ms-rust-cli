@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod info;
 pub mod list;
+pub mod route;
 pub mod search;
 pub mod show;
 pub mod topics;

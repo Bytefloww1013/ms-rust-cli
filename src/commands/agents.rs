@@ -24,16 +24,17 @@ Use the `msrust` command to read Microsoft's Pragmatic Rust Guidelines. The guid
 
 Before you write or review Rust:
 
-1. Run `msrust route --task \"<what you are about to do>\" --repo .` for a task, or `msrust route --file src/lib.rs` for a file, to select guidelines.
+1. Run `msrust route --task \"<what you are about to do>\" --repo .` for a task, or `msrust route --file src/lib.rs` for a file. It lists selected guidelines, selected topics (whole sections), and universal baseline guidelines.
 2. Read each selected guideline with `msrust show <ID>`, for example `msrust show M-APP-ERROR`.
-3. Use `msrust search` for anything else, for example `msrust search <words>` or `msrust search <words> --full`.
-4. Cite guideline ids, such as `M-APP-ERROR`, in review comments.
-5. Prefer `--json` when parsing command output.
+3. Browse each selected topic with `msrust list --topic <slug>`, or print it in full with `msrust show <slug>`.
+4. Use `msrust search` for anything else, for example `msrust search <words>` or `msrust search <words> --full`.
+5. Cite guideline ids, such as `M-APP-ERROR`, in review comments.
+6. Prefer `--json` when parsing command output.
 
 Commands:
 
-- `msrust route --task \"<what you are about to do>\" --repo .` selects guidelines for a task.
-- `msrust route --file src/lib.rs` selects guidelines for a file.
+- `msrust route --task \"<what you are about to do>\" --repo .` selects guidelines, topics, and baseline entries.
+- `msrust route --file src/lib.rs` selects guidelines and topics for a file.
 - `msrust show M-APP-ERROR` prints a guideline or topic by id or slug.
 - `msrust search <words>` finds guidelines matching a question.
 - `msrust search <words> --full` prints matching guidelines in full.

@@ -1,0 +1,990 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+/// Expected universal baseline guideline ids in upstream order.
+const BASELINE_IDS: &[&str] = &[
+    "M-DOCUMENTED-MAGIC",
+    "M-LINT-OVERRIDE-EXPECT",
+    "M-LOG-STRUCTURED",
+    "M-PUBLIC-DEBUG",
+    "M-PUBLIC-DISPLAY",
+    "M-REGULAR-FN",
+    "M-SHORT-NAMES",
+    "M-SMALLER-CRATES",
+    "M-STATIC-VERIFICATION",
+    "M-UPSTREAM-GUIDELINES",
+    "M-WEASEL-WORDS",
+];
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_msrust"))
+        .args(args)
+        .output()
+        .expect("failed to execute msrust binary")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
+}
+
+fn fixture(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(relative)
+}
+
+fn path_arg(path: &Path) -> &str {
+    path.to_str().expect("test path is UTF-8")
+}
+
+fn json_doc(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(output));
+    assert_eq!(stderr(output), "");
+    serde_json::from_str(&stdout(output)).expect("stdout is one JSON document")
+}
+
+const LIBRARY_TOPIC_SLUGS: &[&str] = &[
+    "libraries-building-guidelines",
+    "libraries-interoperability-guidelines",
+    "libraries-resilience-guidelines",
+    "libraries-ux-guidelines",
+];
+
+const DRILL_DOWN_HINT: &str = "Run `msrust show <ID>` to read a guideline in full, or `msrust list --topic <slug>` (or `msrust show <slug>`) for a topic.";
+
+fn selected(doc: &Value) -> &[Value] {
+    doc["selected"]
+        .as_array()
+        .expect("selected is a JSON array")
+}
+
+fn topics(doc: &Value) -> &[Value] {
+    doc["topics"].as_array().expect("topics is a JSON array")
+}
+
+fn baseline(doc: &Value) -> &[Value] {
+    doc["baseline"]
+        .as_array()
+        .expect("baseline is a JSON array")
+}
+
+fn ids(entries: &[Value]) -> Vec<&str> {
+    entries
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id is a string"))
+        .collect()
+}
+
+fn slugs(entries: &[Value]) -> Vec<&str> {
+    entries
+        .iter()
+        .map(|entry| entry["slug"].as_str().expect("slug is a string"))
+        .collect()
+}
+
+fn find_entry<'a>(entries: &'a [Value], id: &str) -> &'a Value {
+    entries
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(id))
+        .unwrap_or_else(|| panic!("missing entry {id} in {entries:?}"))
+}
+
+fn find_topic<'a>(entries: &'a [Value], slug: &str) -> &'a Value {
+    entries
+        .iter()
+        .find(|entry| entry["slug"].as_str() == Some(slug))
+        .unwrap_or_else(|| panic!("missing topic {slug} in {entries:?}"))
+}
+
+fn reasons(entry: &Value) -> Vec<&str> {
+    entry["reasons"]
+        .as_array()
+        .expect("reasons is a JSON array")
+        .iter()
+        .map(|reason| reason.as_str().expect("reason is a string"))
+        .collect()
+}
+
+fn assert_json_keys(value: &Value, expected: &[&str]) {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .expect("JSON value is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys.as_slice(), expected);
+}
+
+fn assert_baseline(doc: &Value) {
+    assert_json_keys(doc, &["baseline", "selected", "topics"]);
+    let entries = baseline(doc);
+    assert_eq!(ids(entries), BASELINE_IDS);
+    for entry in entries {
+        assert_json_keys(entry, &["id", "section", "title", "why"]);
+        assert_eq!(entry["section"].as_str(), Some("universal-guidelines"));
+    }
+}
+
+fn assert_empty(entries: &[Value]) {
+    assert_eq!(entries.len(), 0, "expected empty slice, got: {entries:?}");
+}
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("msrust-route-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("creates test directory");
+        Self { path }
+    }
+
+    fn write(&self, relative: &str, contents: &str) -> PathBuf {
+        let file = self.path.join(relative);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).expect("creates parent directory");
+        }
+        fs::write(&file, contents).expect("writes test file");
+        file
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn unsafe_fixture_routes_to_unsafe_and_soundness_guidelines() {
+    let file = fixture("unsafe.rs");
+    let output = run(&["route", "--file", path_arg(&file), "--json"]);
+    let doc = json_doc(&output);
+    assert_baseline(&doc);
+    assert_empty(topics(&doc));
+
+    let entries = selected(&doc);
+    assert_eq!(
+        ids(entries),
+        ["M-UNSAFE-IMPLIES-UB", "M-UNSAFE", "M-UNSOUND"]
+    );
+    for entry in entries {
+        assert_json_keys(entry, &["id", "reasons", "section", "title", "why"]);
+        let entry_reasons = reasons(entry);
+        assert_eq!(entry_reasons.len(), 1);
+        assert!(
+            entry_reasons[0].contains("unsafe"),
+            "reason lacks signal name: {entry_reasons:?}"
+        );
+    }
+    assert_eq!(
+        find_entry(entries, "M-UNSAFE")["title"].as_str(),
+        Some("Unsafe needs reason, should be avoided")
+    );
+    assert_eq!(
+        find_entry(entries, "M-UNSAFE")["why"].as_str(),
+        Some("memory safety and a minimal attack surface.")
+    );
+}
+
+#[test]
+fn text_output_orders_sections_omits_empty_headings_and_prints_hint() {
+    let file = fixture("unsafe.rs");
+    let output = run(&["route", "--file", path_arg(&file)]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), "");
+
+    let text = stdout(&output);
+    assert!(!text.contains('\u{1b}'));
+    let selected_pos = text
+        .find("## Selected guidelines")
+        .expect("has Selected guidelines heading");
+    assert!(!text.contains("## Selected topics"));
+    let baseline_pos = text.find("## Baseline").expect("has Baseline heading");
+    assert!(selected_pos < baseline_pos);
+    assert!(
+        text.contains("- `M-UNSAFE` Unsafe needs reason, should be avoided: memory safety and a minimal attack surface.\n  - `unsafe`")
+    );
+    assert!(text.contains("- `M-DOCUMENTED-MAGIC` Magic values are documented"));
+    assert!(
+        text.ends_with(&format!("\n\n{DRILL_DOWN_HINT}\n")),
+        "unexpected ending:\n{text}"
+    );
+
+    let lib_repo = fixture("lib-crate");
+    let lib_output = run(&["route", "--repo", path_arg(&lib_repo)]);
+    assert_eq!(lib_output.status.code(), Some(0));
+    assert_eq!(stderr(&lib_output), "");
+    let lib_text = stdout(&lib_output);
+    assert!(!lib_text.contains("## Selected guidelines"));
+    let lib_topics_pos = lib_text
+        .find("## Selected topics")
+        .expect("has Selected topics heading");
+    let lib_baseline_pos = lib_text.find("## Baseline").expect("has Baseline heading");
+    assert!(lib_topics_pos < lib_baseline_pos);
+    assert!(lib_text.contains(
+        "- `libraries-building-guidelines`: Libraries / Building Guidelines (3 guidelines)\n  - package has a library target, so library guidelines apply"
+    ));
+    assert!(
+        lib_text.ends_with(&format!("\n\n{DRILL_DOWN_HINT}\n")),
+        "unexpected ending:\n{lib_text}"
+    );
+
+    let bin_repo = fixture("bin-crate");
+    let combined = run(&[
+        "route",
+        "--task",
+        "write a proc macro",
+        "--repo",
+        path_arg(&bin_repo),
+    ]);
+    assert_eq!(combined.status.code(), Some(0));
+    assert_eq!(stderr(&combined), "");
+    let combined_text = stdout(&combined);
+    let g_pos = combined_text
+        .find("## Selected guidelines")
+        .expect("has Selected guidelines heading");
+    let t_pos = combined_text
+        .find("## Selected topics")
+        .expect("has Selected topics heading");
+    let b_pos = combined_text
+        .find("## Baseline")
+        .expect("has Baseline heading");
+    assert!(g_pos < t_pos && t_pos < b_pos);
+    assert!(
+        combined_text.ends_with(&format!("\n\n{DRILL_DOWN_HINT}\n")),
+        "unexpected ending:\n{combined_text}"
+    );
+}
+
+#[test]
+fn library_crate_routes_to_library_topics_and_expands_with_flag() {
+    let repo = fixture("lib-crate");
+    let manifest = repo.join("Cargo.toml");
+    for args in [
+        &["route", "--repo", path_arg(&repo), "--json"][..],
+        &["route", "--file", path_arg(&manifest), "--json"][..],
+    ] {
+        let doc = json_doc(&run(args));
+        assert_baseline(&doc);
+        let entries = selected(&doc);
+        assert!(
+            entries.len() <= 10,
+            "expected at most 10 selected guidelines, got {}",
+            entries.len()
+        );
+        assert_empty(entries);
+
+        let topic_entries = topics(&doc);
+        assert_eq!(slugs(topic_entries), LIBRARY_TOPIC_SLUGS);
+        for topic in topic_entries {
+            assert_json_keys(topic, &["count", "reasons", "slug", "title"]);
+            assert_eq!(
+                reasons(topic),
+                ["package has a library target, so library guidelines apply"]
+            );
+        }
+        assert_eq!(
+            find_topic(topic_entries, "libraries-building-guidelines")["title"].as_str(),
+            Some("Libraries / Building Guidelines")
+        );
+        assert_eq!(
+            find_topic(topic_entries, "libraries-building-guidelines")["count"].as_u64(),
+            Some(3)
+        );
+        assert_eq!(
+            find_topic(topic_entries, "libraries-interoperability-guidelines")["count"].as_u64(),
+            Some(7)
+        );
+        assert_eq!(
+            find_topic(topic_entries, "libraries-resilience-guidelines")["count"].as_u64(),
+            Some(9)
+        );
+        assert_eq!(
+            find_topic(topic_entries, "libraries-ux-guidelines")["count"].as_u64(),
+            Some(14)
+        );
+    }
+
+    for args in [
+        &["route", "--repo", path_arg(&repo), "--expand", "--json"][..],
+        &["route", "--file", path_arg(&manifest), "--expand", "--json"][..],
+    ] {
+        let doc = json_doc(&run(args));
+        assert_baseline(&doc);
+        assert_empty(topics(&doc));
+        let entries = selected(&doc);
+        let entry_ids = ids(entries);
+        assert!(entry_ids.contains(&"M-OOBE"));
+        assert!(entry_ids.contains(&"M-DONT-LEAK-TYPES"));
+        assert!(entry_ids.contains(&"M-AVOID-STATICS"));
+        assert!(entry_ids.contains(&"M-ERRORS-CANONICAL-STRUCTS"));
+        assert!(!entry_ids.contains(&"M-APP-ERROR"));
+        assert_eq!(
+            find_entry(entries, "M-OOBE")["section"].as_str(),
+            Some("libraries-building-guidelines")
+        );
+    }
+}
+
+#[test]
+fn binary_only_crate_routes_to_application_topic_and_expands_to_app_error() {
+    let repo = fixture("bin-crate");
+    let manifest = repo.join("Cargo.toml");
+    for args in [
+        &["route", "--repo", path_arg(&repo), "--json"][..],
+        &["route", "--file", path_arg(&manifest), "--json"][..],
+    ] {
+        let doc = json_doc(&run(args));
+        assert_baseline(&doc);
+        assert_empty(selected(&doc));
+
+        let topic_entries = topics(&doc);
+        assert_eq!(slugs(topic_entries), ["application-guidelines"]);
+        let app_topic = find_topic(topic_entries, "application-guidelines");
+        assert_json_keys(app_topic, &["count", "reasons", "slug", "title"]);
+        assert_eq!(app_topic["title"].as_str(), Some("Application Guidelines"));
+        assert_eq!(app_topic["count"].as_u64(), Some(3));
+        assert_eq!(
+            reasons(app_topic),
+            ["package has only a binary target, so application guidelines apply"]
+        );
+    }
+
+    let list_doc: Value = serde_json::from_str(&stdout(&run(&[
+        "list",
+        "--topic",
+        "application-guidelines",
+        "--json",
+    ])))
+    .expect("list JSON is valid");
+    let list_ids = ids(list_doc.as_array().expect("list JSON is an array"));
+    assert_eq!(list_ids, ["M-APP-ERROR", "M-MIMALLOC-APPS", "M-TARGET-CPU"]);
+
+    for args in [
+        &["route", "--repo", path_arg(&repo), "--expand", "--json"][..],
+        &["route", "--file", path_arg(&manifest), "--expand", "--json"][..],
+    ] {
+        let doc = json_doc(&run(args));
+        assert_baseline(&doc);
+        assert_empty(topics(&doc));
+        let entries = selected(&doc);
+        assert_eq!(
+            ids(entries),
+            ["M-APP-ERROR", "M-MIMALLOC-APPS", "M-TARGET-CPU"]
+        );
+        assert_eq!(
+            find_entry(entries, "M-APP-ERROR")["section"].as_str(),
+            Some("application-guidelines")
+        );
+    }
+}
+
+#[test]
+fn manifest_tables_and_mixed_crate_follow_library_precedence() {
+    let dir = TestDir::new("targets");
+    let lib_table = dir.write(
+        "lib-table/Cargo.toml",
+        "[package]\nname = \"only-lib\"\n\n[lib]\npath = \"custom.rs\"\n",
+    );
+    let lib_doc = json_doc(&run(&["route", "--file", path_arg(&lib_table), "--json"]));
+    assert_eq!(slugs(topics(&lib_doc)), LIBRARY_TOPIC_SLUGS);
+
+    let bin_table = dir.write(
+        "bin-table/Cargo.toml",
+        "[package]\nname = \"only-bin\"\n\n[[bin]]\nname = \"only-bin\"\npath = \"custom.rs\"\n",
+    );
+    let bin_doc = json_doc(&run(&["route", "--file", path_arg(&bin_table), "--json"]));
+    assert_eq!(slugs(topics(&bin_doc)), ["application-guidelines"]);
+
+    let mixed_dir = dir.path.join("mixed");
+    dir.write("mixed/Cargo.toml", "[package]\nname = \"mixed\"\n");
+    dir.write("mixed/src/lib.rs", "pub fn ok() {}\n");
+    dir.write("mixed/src/main.rs", "fn main() {}\n");
+    let mixed_doc = json_doc(&run(&["route", "--repo", path_arg(&mixed_dir), "--json"]));
+    assert_eq!(slugs(topics(&mixed_doc)), LIBRARY_TOPIC_SLUGS);
+}
+
+#[test]
+fn proc_macro_fixture_routes_to_macros_topic_and_expands() {
+    let repo = fixture("proc-macro-crate");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    assert_baseline(&doc);
+    assert_empty(selected(&doc));
+    let topic_entries = topics(&doc);
+    assert_eq!(
+        slugs(topic_entries),
+        [
+            "macros-guidelines",
+            "libraries-building-guidelines",
+            "libraries-interoperability-guidelines",
+            "libraries-resilience-guidelines",
+            "libraries-ux-guidelines",
+        ]
+    );
+    assert!(
+        reasons(find_topic(topic_entries, "macros-guidelines"))
+            .iter()
+            .any(|reason| reason.contains("proc-macro = true"))
+    );
+
+    let expanded = json_doc(&run(&[
+        "route",
+        "--repo",
+        path_arg(&repo),
+        "--expand",
+        "--json",
+    ]));
+    assert_baseline(&expanded);
+    assert_empty(topics(&expanded));
+    let entries = selected(&expanded);
+    assert!(ids(entries).contains(&"M-PROC-IMPL"));
+    assert!(
+        reasons(find_entry(entries, "M-PROC-IMPL"))
+            .iter()
+            .any(|reason| reason.contains("proc-macro = true"))
+    );
+}
+
+#[test]
+fn workspace_fixture_sorts_topics_and_keeps_guideline_entries() {
+    let repo = fixture("workspace-repo");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    assert_baseline(&doc);
+
+    let topic_entries = topics(&doc);
+    assert_eq!(
+        slugs(topic_entries),
+        [
+            "libraries-building-guidelines",
+            "application-guidelines",
+            "ffi-guidelines",
+            "macros-guidelines",
+            "project-guidelines",
+            "libraries-interoperability-guidelines",
+            "libraries-resilience-guidelines",
+            "libraries-ux-guidelines",
+        ]
+    );
+    assert_eq!(
+        reasons(find_topic(topic_entries, "libraries-building-guidelines")).len(),
+        3
+    );
+    let topic_counts: Vec<usize> = topic_entries
+        .iter()
+        .map(|topic| reasons(topic).len())
+        .collect();
+    assert_eq!(topic_counts, [3, 1, 1, 1, 1, 1, 1, 1]);
+
+    // Specific guideline rules stay in `selected`, even when their section is
+    // also present in `topics` (e.g., `M-AVOID-STATICS` in resilience).
+    let entries = selected(&doc);
+    let entry_ids = ids(entries);
+    assert_eq!(
+        entry_ids,
+        [
+            "M-TAUTOLOGICAL-TESTS",
+            "M-INTEGRATION-TESTS",
+            "M-TEST-UTIL",
+            "M-PANIC-CONTINUATION",
+            "M-PANIC-IS-STOP",
+            "M-PANIC-MESSAGE",
+            "M-PANIC-ON-BUG",
+            "M-YIELD-POINTS",
+            "M-AVOID-STATICS",
+        ]
+    );
+    assert_eq!(reasons(find_entry(entries, "M-INTEGRATION-TESTS")).len(), 2);
+    assert_eq!(reasons(find_entry(entries, "M-AVOID-STATICS")).len(), 1);
+    assert!(
+        slugs(topic_entries).contains(&"libraries-resilience-guidelines"),
+        "expected resilience topic alongside M-AVOID-STATICS"
+    );
+}
+
+#[test]
+fn workspace_fixture_expand_restores_guideline_expansion() {
+    let repo = fixture("workspace-repo");
+    let expanded = json_doc(&run(&[
+        "route",
+        "--repo",
+        path_arg(&repo),
+        "--expand",
+        "--json",
+    ]));
+    assert_baseline(&expanded);
+    assert_empty(topics(&expanded));
+    let expanded_entries = selected(&expanded);
+    let expanded_ids = ids(expanded_entries);
+
+    // Every signal present in the workspace fixture selects its target.
+    for expected in [
+        "M-CARGO-WORKSPACE",
+        "M-FEATURES-ADDITIVE",
+        "M-OOBE",
+        "M-SYS-CRATES",
+        "M-FFI-NAMING",
+        "M-EXAMPLE-OVER-PROC",
+        "M-YIELD-POINTS",
+        "M-PANIC-IS-STOP",
+        "M-AVOID-STATICS",
+        "M-INTEGRATION-TESTS",
+        "M-TEST-UTIL",
+        "M-TAUTOLOGICAL-TESTS",
+        "M-APP-ERROR",
+    ] {
+        assert!(
+            expanded_ids.contains(&expected),
+            "missing {expected} in {expanded_ids:?}"
+        );
+    }
+
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-FEATURES-ADDITIVE")).len(),
+        3
+    );
+    assert_eq!(reasons(find_entry(expanded_entries, "M-OOBE")).len(), 3);
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-SYS-CRATES")).len(),
+        3
+    );
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-INTEGRATION-TESTS")).len(),
+        3
+    );
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-TEST-UTIL")).len(),
+        3
+    );
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-AVOID-STATICS")).len(),
+        2
+    );
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-CARGO-WORKSPACE")).len(),
+        1
+    );
+
+    let counts: Vec<usize> = expanded_entries
+        .iter()
+        .map(|entry| reasons(entry).len())
+        .collect();
+    assert!(
+        counts.windows(2).all(|pair| pair[0] >= pair[1]),
+        "entries are not sorted by descending reason count: {counts:?}"
+    );
+    assert_eq!(
+        &expanded_ids[..5],
+        [
+            "M-FEATURES-ADDITIVE",
+            "M-OOBE",
+            "M-SYS-CRATES",
+            "M-INTEGRATION-TESTS",
+            "M-TEST-UTIL",
+        ]
+    );
+}
+
+#[test]
+fn task_text_routes_through_search_without_stop_word_noise() {
+    let doc = json_doc(&run(&["route", "--task", "write a proc macro", "--json"]));
+    assert_baseline(&doc);
+    assert_empty(topics(&doc));
+    let entries = selected(&doc);
+    assert_eq!(entries.len(), 5);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["section"].as_str() == Some("macros-guidelines"))
+    );
+    let example_entry = find_entry(entries, "M-EXAMPLE-OVER-PROC");
+    assert_eq!(
+        reasons(example_entry),
+        ["task text matches: write proc macro"]
+    );
+}
+
+#[test]
+fn task_reason_managing_errors_in_libraries_stems_and_drops_stop_words() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "managing errors in libraries",
+        "--json",
+    ]));
+    assert_eq!(
+        reasons(find_entry(selected(&doc), "M-FROM-ERROR")),
+        ["task text matches: errors"]
+    );
+}
+
+#[test]
+fn task_reason_cloning_services_includes_stemmed_cloning() {
+    let doc = json_doc(&run(&["route", "--task", "cloning services", "--json"]));
+    assert_eq!(
+        reasons(find_entry(selected(&doc), "M-SERVICES-CLONE")),
+        ["task text matches: cloning services"]
+    );
+}
+
+#[test]
+fn task_reason_feature_gates_includes_stemmed_gates() {
+    let doc = json_doc(&run(&["route", "--task", "feature gates", "--json"]));
+    assert_eq!(
+        reasons(find_entry(selected(&doc), "M-TEST-UTIL")),
+        ["task text matches: feature gates"]
+    );
+}
+
+#[test]
+fn task_reason_m_unsafe_distinguishes_exact_id_from_unsafe_token() {
+    let doc = json_doc(&run(&["route", "--task", "M-UNSAFE", "--json"]));
+    let entries = selected(&doc);
+    assert_eq!(
+        reasons(find_entry(entries, "M-UNSAFE")),
+        ["task text matches: m-unsafe"]
+    );
+    for id in [
+        "M-UNSAFE-IMPLIES-UB",
+        "M-UNSOUND",
+        "M-FFI-TRANSLATES",
+        "M-ESCAPE-HATCHES",
+    ] {
+        assert_eq!(
+            reasons(find_entry(entries, id)),
+            ["task text matches: unsafe"],
+            "unexpected reason for {id}"
+        );
+    }
+}
+
+#[test]
+fn task_matching_baseline_or_topic_guideline_keeps_entry_in_selected() {
+    let doc = json_doc(&run(&["route", "--task", "magic values", "--json"]));
+    assert_baseline(&doc);
+    assert_empty(topics(&doc));
+    assert!(ids(selected(&doc)).contains(&"M-DOCUMENTED-MAGIC"));
+    assert!(ids(baseline(&doc)).contains(&"M-DOCUMENTED-MAGIC"));
+
+    let bin_repo = fixture("bin-crate");
+    let overlap = json_doc(&run(&[
+        "route",
+        "--task",
+        "app error",
+        "--repo",
+        path_arg(&bin_repo),
+        "--json",
+    ]));
+    assert_baseline(&overlap);
+    assert!(ids(selected(&overlap)).contains(&"M-APP-ERROR"));
+    assert_eq!(slugs(topics(&overlap)), ["application-guidelines"]);
+}
+
+#[test]
+fn multiple_file_flags_combine_signals() {
+    let dir = TestDir::new("multi-file");
+    let first = dir.write("first.rs", "pub async fn work() {}\n");
+    let second = dir.write("second.rs", "pub fn boom() { panic!(\"stop\"); }\n");
+    let tests_file = dir.write("tests/only_tests.rs", "pub fn helper() {}\n");
+    let doc = json_doc(&run(&[
+        "route",
+        "--file",
+        path_arg(&first),
+        "--file",
+        path_arg(&second),
+        "--file",
+        path_arg(&tests_file),
+        "--json",
+    ]));
+    assert_baseline(&doc);
+    assert_empty(topics(&doc));
+    let entry_ids = ids(selected(&doc));
+    assert!(entry_ids.contains(&"M-YIELD-POINTS"));
+    assert!(entry_ids.contains(&"M-PANIC-IS-STOP"));
+    assert!(entry_ids.contains(&"M-INTEGRATION-TESTS"));
+    assert!(
+        reasons(find_entry(selected(&doc), "M-INTEGRATION-TESTS"))
+            .iter()
+            .any(|reason| reason.contains("tests/"))
+    );
+}
+
+#[test]
+fn readme_route_examples_succeed() {
+    let task_repo = run(&["route", "--task", "write a proc macro", "--repo", "."]);
+    assert_eq!(
+        task_repo.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&task_repo)
+    );
+    assert!(stdout(&task_repo).contains("## Selected guidelines"));
+    assert!(stdout(&task_repo).contains("## Selected topics"));
+    assert!(stdout(&task_repo).contains("## Baseline"));
+
+    let file = run(&["route", "--file", "src/lib.rs"]);
+    assert_eq!(file.status.code(), Some(0), "stderr: {}", stderr(&file));
+    assert!(stdout(&file).contains("## Baseline"));
+
+    let expanded = run(&["route", "--repo", ".", "--expand"]);
+    assert_eq!(
+        expanded.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&expanded)
+    );
+    assert!(stdout(&expanded).contains("## Selected guidelines"));
+    assert!(!stdout(&expanded).contains("## Selected topics"));
+    assert!(stdout(&expanded).contains("## Baseline"));
+}
+
+#[test]
+fn missing_or_invalid_paths_exit_one_and_name_the_path() {
+    let dir = TestDir::new("missing");
+    let missing_file = dir.path.join("no-such-file.rs");
+    let missing_repo = dir.path.join("no-such-repo");
+    let plain_file = dir.write("plain.rs", "pub fn ok() {}\n");
+
+    let file_out = run(&["route", "--file", path_arg(&missing_file)]);
+    assert_eq!(file_out.status.code(), Some(1));
+    assert_eq!(stdout(&file_out), "");
+    assert!(stderr(&file_out).contains(path_arg(&missing_file)));
+
+    let repo_out = run(&["route", "--repo", path_arg(&missing_repo)]);
+    assert_eq!(repo_out.status.code(), Some(1));
+    assert_eq!(stdout(&repo_out), "");
+    assert!(stderr(&repo_out).contains(path_arg(&missing_repo)));
+
+    let not_dir = run(&["route", "--repo", path_arg(&plain_file)]);
+    assert_eq!(not_dir.status.code(), Some(1));
+    assert_eq!(stdout(&not_dir), "");
+    assert!(stderr(&not_dir).contains("not a directory"));
+    assert!(stderr(&not_dir).contains(path_arg(&plain_file)));
+
+    let non_utf8 = dir.path.join("invalid.rs");
+    fs::write(&non_utf8, [0xff, 0xfe, b'\n']).expect("writes non-UTF-8 file");
+    let non_utf8_out = run(&["route", "--file", path_arg(&non_utf8)]);
+    assert_eq!(non_utf8_out.status.code(), Some(1));
+    assert_eq!(stdout(&non_utf8_out), "");
+    assert!(stderr(&non_utf8_out).contains(path_arg(&non_utf8)));
+}
+
+#[cfg(unix)]
+struct RestoreMode {
+    path: PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl RestoreMode {
+    fn lock(path: &Path, locked: u32, restore: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(path, fs::Permissions::from_mode(locked)).expect("updates mode");
+        Self {
+            path: path.to_path_buf(),
+            mode: restore,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_explicit_file_and_repo_root_exit_one_and_name_the_path() {
+    let dir = TestDir::new("unreadable-explicit");
+    let unreadable_file = dir.write("secret.rs", "unsafe { }\n");
+    let _file_guard = RestoreMode::lock(&unreadable_file, 0o000, 0o600);
+
+    let file_out = run(&["route", "--file", path_arg(&unreadable_file)]);
+    assert_eq!(file_out.status.code(), Some(1));
+    assert_eq!(stdout(&file_out), "");
+    assert!(
+        stderr(&file_out).contains(path_arg(&unreadable_file)),
+        "stderr: {}",
+        stderr(&file_out)
+    );
+
+    let unreadable_repo = dir.path.join("unreadable-repo");
+    fs::create_dir_all(&unreadable_repo).expect("creates repo dir");
+    let _repo_guard = RestoreMode::lock(&unreadable_repo, 0o000, 0o700);
+
+    let repo_out = run(&["route", "--repo", path_arg(&unreadable_repo)]);
+    assert_eq!(repo_out.status.code(), Some(1));
+    assert_eq!(stdout(&repo_out), "");
+    assert!(
+        stderr(&repo_out).contains(path_arg(&unreadable_repo)),
+        "stderr: {}",
+        stderr(&repo_out)
+    );
+}
+
+#[test]
+fn repo_walk_skips_non_utf8_file_with_warning_and_continues() {
+    let dir = TestDir::new("non-utf8-repo");
+    dir.write("src/ok.rs", "unsafe { }\n");
+    let bad = dir.path.join("src/bad.rs");
+    fs::write(&bad, [0xff, 0xfe, b'\n']).expect("writes non-UTF-8 file");
+
+    let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 1, "expected one warning line, got:\n{warn}");
+    assert!(lines[0].contains(path_arg(&bad)), "warning: {}", lines[0]);
+
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert!(ids(selected(&doc)).contains(&"M-UNSAFE"));
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_walk_skips_unreadable_entries_with_warnings_and_continues() {
+    let dir = TestDir::new("unreadable-repo-walk");
+    dir.write("src/ok.rs", "unsafe { }\n");
+    let bad_rs = dir.write("src/secret.rs", "panic!(\"hidden\");\n");
+    let bad_manifest = dir.write("Cargo.toml", "[package]\nname = \"hidden\"\n");
+    let bad_dir = dir.path.join("locked");
+    fs::create_dir_all(&bad_dir).expect("creates locked subdir");
+
+    let _rs_guard = RestoreMode::lock(&bad_rs, 0o000, 0o600);
+    let _manifest_guard = RestoreMode::lock(&bad_manifest, 0o000, 0o600);
+    let _dir_guard = RestoreMode::lock(&bad_dir, 0o000, 0o700);
+
+    let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 3, "expected 3 warning lines, got:\n{warn}");
+    for path in [&bad_rs, &bad_manifest, &bad_dir] {
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains(path_arg(path)))
+                .count(),
+            1,
+            "expected one warning for {}, got:\n{warn}",
+            path.display()
+        );
+    }
+
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert!(ids(selected(&doc)).contains(&"M-UNSAFE"));
+    assert!(!ids(selected(&doc)).contains(&"M-PANIC-IS-STOP"));
+}
+
+#[test]
+fn no_inputs_is_a_clap_usage_error_and_help_has_no_color() {
+    let none = run(&["route"]);
+    assert_eq!(none.status.code(), Some(2));
+    assert_eq!(stdout(&none), "");
+    assert!(stderr(&none).contains("--task"));
+
+    let help = run(&["route", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert_eq!(stderr(&help), "");
+    let text = stdout(&help);
+    for expected in [
+        "Select guidelines for a task, source file, or repository",
+        "--task <TEXT>",
+        "--file <PATH>",
+        "--repo <DIR>",
+        "--expand",
+        "Example:\n  msrust route --file src/lib.rs",
+    ] {
+        assert!(text.contains(expected), "help missing {expected}:\n{text}");
+    }
+    assert!(!text.contains('\u{1b}'));
+
+    let expand_only = run(&["route", "--expand"]);
+    assert_eq!(expand_only.status.code(), Some(2));
+    assert_eq!(stdout(&expand_only), "");
+    assert!(stderr(&expand_only).contains("--task"));
+}
+
+#[test]
+fn repo_walk_skips_target_hidden_dirs_and_oversized_files() {
+    let dir = TestDir::new("skips");
+    dir.write("src/ok.rs", "pub fn ok() {}\n");
+    dir.write("target/generated.rs", "unsafe { }\n");
+    dir.write(".hidden/secret.rs", "panic!(\"hidden\");\n");
+    let oversized = format!(
+        "// {}\nmacro_rules! ignored {{ () => {{}}; }}\n",
+        "x".repeat(1_000_000)
+    );
+    dir.write("src/huge.rs", &oversized);
+
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&dir.path), "--json"]));
+    assert_baseline(&doc);
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_walk_skips_file_and_directory_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new("symlinks");
+    let outside = TestDir::new("symlinks-outside");
+    let outside_file = outside.write("unsafe.rs", "unsafe { }\n");
+    let outside_dir = outside.path.join("nested");
+    outside.write("nested/panic.rs", "panic!(\"outside\");\n");
+
+    dir.write("src/ok.rs", "pub fn ok() {}\n");
+    symlink(&outside_file, dir.path.join("src/link.rs")).expect("creates file symlink");
+    symlink(&outside_dir, dir.path.join("linked_dir")).expect("creates dir symlink");
+
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&dir.path), "--json"]));
+    assert_baseline(&doc);
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
+}
+
+#[test]
+fn repo_walk_caps_rs_files_at_2000_and_warns_on_stderr() {
+    let dir = TestDir::new("cap");
+    for index in 0..2000 {
+        dir.write(&format!("src/f{index:04}.rs"), "pub fn ok() {}\n");
+    }
+    let oversized = format!("// {}\nunsafe {{ }}\n", "x".repeat(1_000_000));
+    dir.write("src/z_huge.rs", &oversized);
+
+    // Oversized file beyond the 2000th readable file does not trigger truncation.
+    let no_warn = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(no_warn.status.code(), Some(0));
+    assert_eq!(stderr(&no_warn), "");
+
+    // One more normal .rs file triggers the cap warning on stderr.
+    dir.write("src/z_extra.rs", "unsafe { }\n");
+    let capped = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(capped.status.code(), Some(0));
+    assert!(
+        stderr(&capped).contains("2000"),
+        "expected cap warning, got: {}",
+        stderr(&capped)
+    );
+    let doc: Value = serde_json::from_str(&stdout(&capped)).expect("valid JSON");
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
+}

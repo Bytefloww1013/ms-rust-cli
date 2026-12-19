@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, ColorChoice, Parser, Subcommand};
+use clap::{ArgGroup, Args, ColorChoice, Parser, Subcommand};
 
 /// Query Microsoft's Pragmatic Rust Guidelines from the command line.
 #[derive(Debug, Parser)]
@@ -45,6 +45,9 @@ pub enum Command {
     /// Print the tool version and embedded guidelines metadata.
     #[command(after_help = "Example:\n  msrust info --json")]
     Info(InfoArgs),
+    /// Select guidelines for a task, source file, or repository.
+    #[command(after_help = "Example:\n  msrust route --file src/lib.rs")]
+    Route(RouteArgs),
 }
 
 /// Arguments for the `topics` command.
@@ -103,4 +106,29 @@ pub struct InfoArgs {
     /// Print the license text for the embedded guidelines.
     #[arg(long, conflicts_with = "json")]
     pub license: bool,
+}
+
+/// Arguments for the `route` command.
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("input")
+        .required(true)
+        .multiple(true)
+        .arg("task")
+        .arg("files")
+        .arg("repo")
+))]
+pub struct RouteArgs {
+    /// Task text to match through ranked search.
+    #[arg(long, value_name = "TEXT")]
+    pub task: Option<String>,
+    /// Rust source or Cargo.toml file to scan. Repeat the argument for more files.
+    #[arg(long = "file", value_name = "PATH")]
+    pub files: Vec<PathBuf>,
+    /// Repository directory whose Cargo.toml and .rs files are scanned.
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+    /// Expand matched sections into individual guideline entries.
+    #[arg(long)]
+    pub expand: bool,
 }

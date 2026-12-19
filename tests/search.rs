@@ -184,7 +184,7 @@ fn search_options_limit_zero_returns_no_hits() {
             topic: None,
         },
     );
-    assert!(hits.is_empty());
+    assert_eq!(hits, Vec::new());
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn search_command_limit_zero_is_a_usage_error() {
         assert_eq!(stdout(&output), "");
         let error = stderr(&output);
         assert!(error.contains("--limit"), "stderr: {error}");
-        assert!(error.contains("0"), "stderr: {error}");
+        assert!(error.contains('0'), "stderr: {error}");
     }
 }
 
@@ -233,8 +233,14 @@ fn search_options_limit_and_topic_scope_results() {
 
 #[test]
 fn unknown_query_words_are_ignored_unless_none_match() {
-    assert!(search(corpus(), "zzzzqqqq", &SearchOptions::default()).is_empty());
-    assert!(search(corpus(), "the of", &SearchOptions::default()).is_empty());
+    assert_eq!(
+        search(corpus(), "zzzzqqqq", &SearchOptions::default()),
+        Vec::new()
+    );
+    assert_eq!(
+        search(corpus(), "the of", &SearchOptions::default()),
+        Vec::new()
+    );
 
     let hits = search(corpus(), "unsafe zzzzqqqq", &SearchOptions::default());
     assert_eq!(

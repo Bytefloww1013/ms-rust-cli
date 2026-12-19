@@ -53,11 +53,20 @@ msrust show M-APP-ERROR
 
 ### `msrust route`
 
-Select the guidelines that apply to a task or a source file.
+Select the guidelines and topics that apply to a task, source file, or
+repository. Output groups three lists: selected guidelines (task hits and
+guideline-specific rules), selected topics (whole sections matched by a rule,
+with guideline counts), and universal baseline guidelines.
+
+Run `msrust show <ID>` to read a guideline in full, and
+`msrust list --topic <slug>` (or `msrust show <slug>`) to browse a topic. Pass
+`--expand` to expand matched sections into individual guideline entries instead
+of listing them as topics.
 
 ```bash
 msrust route --task "<what you are about to do>" --repo .
 msrust route --file src/lib.rs
+msrust route --repo . --expand
 ```
 
 ### `msrust search`
@@ -107,8 +116,9 @@ The data commands use these object fields:
 - `list`: an array of `{"id": string, "title": string, "section": string, "why": string}`.
 - `show`: an array of `{"id": string, "title": string, "section": string, "why": string, "version": string | null, "body": string}`.
 - `info`: an object `{"version": string, "guidelines_sha256": string, "guidelines_date": string}`.
+- `route`: an object `{"selected": [{"id": string, "title": string, "why": string, "section": string, "reasons": [string]}], "topics": [{"slug": string, "title": string, "count": integer, "reasons": [string]}], "baseline": [{"id": string, "title": string, "why": string, "section": string}]}`.
 
-`route` and `search` also accept `--json` and print one JSON document.
+`search` also accepts `--json` and prints one JSON document.
 
 ## Exit codes
 

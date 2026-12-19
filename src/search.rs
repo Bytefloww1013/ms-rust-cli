@@ -213,6 +213,14 @@ impl IndexedGuideline {
         }
     }
 
+    /// Return `true` when any indexed field contains stemmed `term`.
+    fn contains(&self, term: &str) -> bool {
+        self.id.contains_key(term)
+            || self.title.contains_key(term)
+            || self.why.contains_key(term)
+            || self.body.contains_key(term)
+    }
+
     /// Return the weighted term-frequency score for one query term before IDF.
     fn score(&self, term: &str) -> f64 {
         field_score(&self.id, term, ID_WEIGHT)
@@ -249,8 +257,40 @@ fn term_counts(text: &str) -> HashMap<String, usize> {
     counts
 }
 
-/// Tokenize, filter, and stem `text`.
-fn tokenize(text: &str) -> Vec<String> {
+/// Return query words that matched `guideline`, in first-seen lowercase form.
+///
+/// Reuses [`STOP_WORDS`], [`tokenize`], [`stem`], and [`exact_id_matches`] so
+/// callers explain the same matches that [`search`] scored.
+pub(crate) fn matched_query_words(query: &str, guideline: &Guideline) -> Vec<String> {
+    let indexed = IndexedGuideline::from_guideline(guideline);
+    let exact_ids = exact_id_matches(query);
+    let single_word = exact_id_words(query).len() == 1;
+    let is_exact_guideline = exact_ids.contains(&guideline.id);
+
+    let mut matched = Vec::new();
+    for raw in query.split_whitespace() {
+        let id_word = trim_id_word(raw);
+        if is_exact_guideline
+            && is_exact_id_candidate(id_word, single_word)
+            && GuidelineId::parse(id_word).as_ref() == Some(&guideline.id)
+        {
+            let lower = id_word.to_lowercase();
+            if !matched.contains(&lower) {
+                matched.push(lower);
+            }
+            continue;
+        }
+        for token in raw_tokens(raw) {
+            if indexed.contains(&stem(&token)) && !matched.contains(&token) {
+                matched.push(token);
+            }
+        }
+    }
+    matched
+}
+
+/// Tokenize and filter `text` into lowercase unstemmed terms.
+fn raw_tokens(text: &str) -> Vec<String> {
     let lowered = text.to_lowercase();
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -258,22 +298,30 @@ fn tokenize(text: &str) -> Vec<String> {
         if ch.is_alphanumeric() {
             current.push(ch);
         } else if !current.is_empty() {
-            push_token(&mut tokens, &current);
+            push_raw_token(&mut tokens, &current);
             current.clear();
         }
     }
     if !current.is_empty() {
-        push_token(&mut tokens, &current);
+        push_raw_token(&mut tokens, &current);
     }
     tokens
 }
 
-/// Filter one raw token and append its stem.
-fn push_token(tokens: &mut Vec<String>, raw: &str) {
+/// Filter one raw token and append it when it is not short or a stop word.
+fn push_raw_token(tokens: &mut Vec<String>, raw: &str) {
     if raw.chars().count() < 2 || STOP_WORDS.contains(&raw) {
         return;
     }
-    tokens.push(stem(raw));
+    tokens.push(raw.to_owned());
+}
+
+/// Tokenize, filter, and stem `text`.
+fn tokenize(text: &str) -> Vec<String> {
+    raw_tokens(text)
+        .into_iter()
+        .map(|token| stem(&token))
+        .collect()
 }
 
 /// Return unique stemmed query terms in first-seen order.
@@ -294,23 +342,36 @@ fn query_terms(query: &str) -> Vec<String> {
 /// of the query, so ids such as `unsafe` do not pin a guideline above stronger
 /// multi-word matches.
 fn exact_id_matches(query: &str) -> HashSet<GuidelineId> {
-    let words: Vec<&str> = query
-        .split_whitespace()
-        .map(|word| word.trim_matches(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-')))
-        .filter(|word| !word.is_empty())
-        .collect();
+    let words = exact_id_words(query);
     let single_word = words.len() == 1;
     words
         .into_iter()
-        .filter(|word| {
-            single_word
-                || word.contains('-')
-                || word
-                    .get(..2)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("m-"))
-        })
+        .filter(|word| is_exact_id_candidate(word, single_word))
         .filter_map(GuidelineId::parse)
         .collect()
+}
+
+/// Split `query` into non-empty words trimmed to ASCII id characters.
+fn exact_id_words(query: &str) -> Vec<&str> {
+    query
+        .split_whitespace()
+        .map(trim_id_word)
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Trim non-id punctuation from both ends of a query word.
+fn trim_id_word(word: &str) -> &str {
+    word.trim_matches(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+}
+
+/// Return `true` when `word` is eligible to match as an exact guideline id.
+fn is_exact_id_candidate(word: &str, single_word: bool) -> bool {
+    single_word
+        || word.contains('-')
+        || word
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("m-"))
 }
 
 /// Strip simple English plural, `ing`, and `ed` suffixes and normalize silent `e`.
@@ -381,7 +442,7 @@ mod tests {
             tokenize("Panics, errors and HANDLING the libraries"),
             ["panic", "error", "handl", "library"]
         );
-        assert!(tokenize("the and of").is_empty());
+        assert_eq!(tokenize("the and of"), [] as [String; 0]);
     }
 
     #[test]

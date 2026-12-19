@@ -12,22 +12,25 @@ use crate::output::{ListEntry, Output};
 ///
 /// Returns a not-found error when `--topic` names no section.
 pub fn run(args: &ListArgs, corpus: &Corpus) -> Result<Output, CliError> {
-    let mut entries = Vec::new();
-    if let Some(topic) = &args.topic {
+    let entries = if let Some(topic) = &args.topic {
         let section =
             section_by_slug(corpus, topic).ok_or_else(|| topic_not_found(corpus, topic))?;
         let slug = section.slug();
-        for guideline in &section.guidelines {
-            entries.push(entry(&slug, guideline));
-        }
+        section
+            .guidelines
+            .iter()
+            .map(|guideline| entry(&slug, guideline))
+            .collect()
     } else {
+        let mut entries = Vec::new();
         for section in corpus.sections() {
             let slug = section.slug();
             for guideline in &section.guidelines {
                 entries.push(entry(&slug, guideline));
             }
         }
-    }
+        entries
+    };
     Ok(Output::List(entries))
 }
 

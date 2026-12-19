@@ -128,4 +128,7 @@ pub struct RouteArgs {
     /// Repository directory whose Cargo.toml and .rs files are scanned.
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
+    /// Expand matched sections into individual guideline entries.
+    #[arg(long)]
+    pub expand: bool,
 }

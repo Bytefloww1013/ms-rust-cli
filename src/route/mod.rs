@@ -33,13 +33,20 @@ pub struct RouteRequest {
     pub files: Vec<PathBuf>,
     /// Repository directory scanned for `Cargo.toml` and `.rs` files.
     pub repo: Option<PathBuf>,
+    /// Whether section rules expand into individual guideline entries.
+    pub expand: bool,
 }
 
 impl RouteRequest {
     /// Create a request from task text, files, and a repository directory.
     #[must_use]
     pub fn new(task: Option<String>, files: Vec<PathBuf>, repo: Option<PathBuf>) -> Self {
-        Self { task, files, repo }
+        Self {
+            task,
+            files,
+            repo,
+            expand: false,
+        }
     }
 }
 
@@ -60,19 +67,38 @@ pub struct RouteEntry {
     pub baseline: bool,
 }
 
-/// Ordered route entries and scan status.
+/// One section entry selected by a section-level routing rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteTopic {
+    /// Lowercase hyphen-separated section slug.
+    pub slug: String,
+    /// Section title from the guidelines text.
+    pub title: String,
+    /// Number of guidelines in the section.
+    pub count: usize,
+    /// Every reason the section was selected.
+    pub reasons: Vec<String>,
+}
+
+/// Ordered route entries, selected topics, and scan status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteResult {
     /// Selected entries first, then baseline entries in upstream order.
     pub entries: Vec<RouteEntry>,
+    /// Selected topics ordered by reason count, then upstream section order.
+    pub topics: Vec<RouteTopic>,
     /// Whether the repository scan hit the `.rs` file limit.
     pub truncated_rs_files: bool,
 }
 
-/// Route a task, files, and a repository to ordered guideline entries.
+/// Route a task, files, and a repository to ordered guidelines and topics.
 ///
-/// Selected entries sort by reason count, highest first, then upstream order.
-/// Universal guidelines follow as baseline entries marked `baseline: true`.
+/// Selected guideline entries sort by reason count, highest first, then
+/// upstream guideline order. By default, rules targeting whole sections produce
+/// `topics` entries sorted by reason count, highest first, then upstream
+/// section order; when `request.expand` is `true`, section rules expand into
+/// `entries` instead and `topics` is empty. Universal guidelines follow as
+/// baseline entries marked `baseline: true`.
 ///
 /// # Errors
 ///
@@ -90,9 +116,10 @@ pub struct RouteResult {
 /// assert!(!result.entries.is_empty());
 /// ```
 pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, CliError> {
-    let mut reasons: HashMap<String, Vec<String>> = HashMap::new();
+    let mut guideline_reasons: HashMap<String, Vec<String>> = HashMap::new();
+    let mut topic_reasons: HashMap<String, Vec<String>> = HashMap::new();
     if let Some(task) = &request.task {
-        add_task_reasons(corpus, task, &mut reasons);
+        add_task_reasons(corpus, task, &mut guideline_reasons);
     }
 
     let mut detected = Vec::new();
@@ -113,10 +140,18 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
         truncated_rs_files = scan.truncated;
     }
 
-    apply_signals(corpus, &detected, &mut reasons);
-    let entries = build_entries(corpus, &reasons);
+    apply_signals(
+        corpus,
+        &detected,
+        request.expand,
+        &mut guideline_reasons,
+        &mut topic_reasons,
+    );
+    let entries = build_entries(corpus, &guideline_reasons);
+    let topics = build_topics(corpus, &topic_reasons);
     Ok(RouteResult {
         entries,
+        topics,
         truncated_rs_files,
     })
 }
@@ -331,7 +366,13 @@ fn add_reason(reasons: &mut HashMap<String, Vec<String>>, id: &str, reason: &str
 }
 
 /// Apply every rule whose signal was detected.
-fn apply_signals(corpus: &Corpus, detected: &[Signal], reasons: &mut HashMap<String, Vec<String>>) {
+fn apply_signals(
+    corpus: &Corpus,
+    detected: &[Signal],
+    expand: bool,
+    guideline_reasons: &mut HashMap<String, Vec<String>>,
+    topic_reasons: &mut HashMap<String, Vec<String>>,
+) {
     for rule in RULES {
         if !detected.contains(&rule.signal) {
             continue;
@@ -340,19 +381,55 @@ fn apply_signals(corpus: &Corpus, detected: &[Signal], reasons: &mut HashMap<Str
             match *target {
                 Target::Guideline(id) => {
                     if let Some(guideline) = corpus.guideline(id) {
-                        add_reason(reasons, guideline.id.as_str(), rule.reason);
+                        add_reason(guideline_reasons, guideline.id.as_str(), rule.reason);
                     }
                 }
                 Target::Section(slug) => {
                     if let Some(section) = corpus.section_by_slug(slug) {
-                        for guideline in &section.guidelines {
-                            add_reason(reasons, guideline.id.as_str(), rule.reason);
+                        if expand {
+                            for guideline in &section.guidelines {
+                                add_reason(guideline_reasons, guideline.id.as_str(), rule.reason);
+                            }
+                        } else {
+                            add_reason(topic_reasons, &section.slug(), rule.reason);
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// Order selected topic entries by reason count, then upstream section order.
+fn build_topics(corpus: &Corpus, reasons: &HashMap<String, Vec<String>>) -> Vec<RouteTopic> {
+    let mut topics: Vec<(usize, RouteTopic)> = Vec::new();
+    for (order, section) in corpus.sections().iter().enumerate() {
+        let slug = section.slug();
+        let Some(entry_reasons) = reasons.get(&slug) else {
+            continue;
+        };
+        if entry_reasons.is_empty() {
+            continue;
+        }
+        topics.push((
+            order,
+            RouteTopic {
+                slug,
+                title: section.title.clone(),
+                count: section.guidelines.len(),
+                reasons: entry_reasons.clone(),
+            },
+        ));
+    }
+    topics.sort_by(|left, right| {
+        right
+            .1
+            .reasons
+            .len()
+            .cmp(&left.1.reasons.len())
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    topics.into_iter().map(|(_, topic)| topic).collect()
 }
 
 /// Order selected entries and append universal baseline entries.

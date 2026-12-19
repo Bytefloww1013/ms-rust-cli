@@ -15,14 +15,18 @@ use crate::route::{MAX_RS_FILES, RouteRequest, route};
 /// Returns a file error when a `--file` path cannot be read or when a `--repo`
 /// path is missing, not a directory, or cannot be scanned.
 pub fn run(args: &RouteArgs, corpus: &Corpus) -> Result<Output, CliError> {
-    let request = RouteRequest::new(args.task.clone(), args.files.clone(), args.repo.clone());
+    let mut request = RouteRequest::new(args.task.clone(), args.files.clone(), args.repo.clone());
+    request.expand = args.expand;
     let result = route(corpus, &request)?;
     if result.truncated_rs_files {
         write_stderr(&format!(
             "msrust route: stopped scanning .rs files after {MAX_RS_FILES} files"
         ));
     }
-    Ok(Output::Route(result.entries))
+    Ok(Output::Route {
+        entries: result.entries,
+        topics: result.topics,
+    })
 }
 
 /// Write one warning line to stderr and ignore a closed or full stream.

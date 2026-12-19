@@ -50,10 +50,23 @@ fn json_doc(output: &Output) -> Value {
     serde_json::from_str(&stdout(output)).expect("stdout is one JSON document")
 }
 
+const LIBRARY_TOPIC_SLUGS: &[&str] = &[
+    "libraries-building-guidelines",
+    "libraries-interoperability-guidelines",
+    "libraries-resilience-guidelines",
+    "libraries-ux-guidelines",
+];
+
+const DRILL_DOWN_HINT: &str = "Run `msrust show <ID>` to read a guideline in full, or `msrust list --topic <slug>` (or `msrust show <slug>`) for a topic.";
+
 fn selected(doc: &Value) -> &[Value] {
     doc["selected"]
         .as_array()
         .expect("selected is a JSON array")
+}
+
+fn topics(doc: &Value) -> &[Value] {
+    doc["topics"].as_array().expect("topics is a JSON array")
 }
 
 fn baseline(doc: &Value) -> &[Value] {
@@ -69,11 +82,25 @@ fn ids(entries: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+fn slugs(entries: &[Value]) -> Vec<&str> {
+    entries
+        .iter()
+        .map(|entry| entry["slug"].as_str().expect("slug is a string"))
+        .collect()
+}
+
 fn find_entry<'a>(entries: &'a [Value], id: &str) -> &'a Value {
     entries
         .iter()
         .find(|entry| entry["id"].as_str() == Some(id))
         .unwrap_or_else(|| panic!("missing entry {id} in {entries:?}"))
+}
+
+fn find_topic<'a>(entries: &'a [Value], slug: &str) -> &'a Value {
+    entries
+        .iter()
+        .find(|entry| entry["slug"].as_str() == Some(slug))
+        .unwrap_or_else(|| panic!("missing topic {slug} in {entries:?}"))
 }
 
 fn reasons(entry: &Value) -> Vec<&str> {
@@ -97,13 +124,17 @@ fn assert_json_keys(value: &Value, expected: &[&str]) {
 }
 
 fn assert_baseline(doc: &Value) {
-    assert_json_keys(doc, &["baseline", "selected"]);
+    assert_json_keys(doc, &["baseline", "selected", "topics"]);
     let entries = baseline(doc);
     assert_eq!(ids(entries), BASELINE_IDS);
     for entry in entries {
         assert_json_keys(entry, &["id", "section", "title", "why"]);
         assert_eq!(entry["section"].as_str(), Some("universal-guidelines"));
     }
+}
+
+fn assert_empty(entries: &[Value]) {
+    assert_eq!(entries.len(), 0, "expected empty slice, got: {entries:?}");
 }
 
 struct TestDir {
@@ -140,6 +171,7 @@ fn unsafe_fixture_routes_to_unsafe_and_soundness_guidelines() {
     let output = run(&["route", "--file", path_arg(&file), "--json"]);
     let doc = json_doc(&output);
     assert_baseline(&doc);
+    assert_empty(topics(&doc));
 
     let entries = selected(&doc);
     assert_eq!(
@@ -166,7 +198,7 @@ fn unsafe_fixture_routes_to_unsafe_and_soundness_guidelines() {
 }
 
 #[test]
-fn text_output_lists_selected_then_baseline_and_show_hint() {
+fn text_output_orders_sections_omits_empty_headings_and_prints_hint() {
     let file = fixture("unsafe.rs");
     let output = run(&["route", "--file", path_arg(&file)]);
     assert_eq!(output.status.code(), Some(0));
@@ -174,7 +206,10 @@ fn text_output_lists_selected_then_baseline_and_show_hint() {
 
     let text = stdout(&output);
     assert!(!text.contains('\u{1b}'));
-    let selected_pos = text.find("## Selected").expect("has Selected heading");
+    let selected_pos = text
+        .find("## Selected guidelines")
+        .expect("has Selected guidelines heading");
+    assert!(!text.contains("## Selected topics"));
     let baseline_pos = text.find("## Baseline").expect("has Baseline heading");
     assert!(selected_pos < baseline_pos);
     assert!(
@@ -182,25 +217,112 @@ fn text_output_lists_selected_then_baseline_and_show_hint() {
     );
     assert!(text.contains("- `M-DOCUMENTED-MAGIC` Magic values are documented"));
     assert!(
-        text.ends_with("\n\nRun `msrust show <ID>` to read a guideline in full.\n"),
+        text.ends_with(&format!("\n\n{DRILL_DOWN_HINT}\n")),
         "unexpected ending:\n{text}"
+    );
+
+    let lib_repo = fixture("lib-crate");
+    let lib_output = run(&["route", "--repo", path_arg(&lib_repo)]);
+    assert_eq!(lib_output.status.code(), Some(0));
+    assert_eq!(stderr(&lib_output), "");
+    let lib_text = stdout(&lib_output);
+    assert!(!lib_text.contains("## Selected guidelines"));
+    let lib_topics_pos = lib_text
+        .find("## Selected topics")
+        .expect("has Selected topics heading");
+    let lib_baseline_pos = lib_text.find("## Baseline").expect("has Baseline heading");
+    assert!(lib_topics_pos < lib_baseline_pos);
+    assert!(lib_text.contains(
+        "- `libraries-building-guidelines`: Libraries / Building Guidelines (3 guidelines)\n  - package has a library target, so library guidelines apply"
+    ));
+    assert!(
+        lib_text.ends_with(&format!("\n\n{DRILL_DOWN_HINT}\n")),
+        "unexpected ending:\n{lib_text}"
+    );
+
+    let bin_repo = fixture("bin-crate");
+    let combined = run(&[
+        "route",
+        "--task",
+        "write a proc macro",
+        "--repo",
+        path_arg(&bin_repo),
+    ]);
+    assert_eq!(combined.status.code(), Some(0));
+    assert_eq!(stderr(&combined), "");
+    let combined_text = stdout(&combined);
+    let g_pos = combined_text
+        .find("## Selected guidelines")
+        .expect("has Selected guidelines heading");
+    let t_pos = combined_text
+        .find("## Selected topics")
+        .expect("has Selected topics heading");
+    let b_pos = combined_text
+        .find("## Baseline")
+        .expect("has Baseline heading");
+    assert!(g_pos < t_pos && t_pos < b_pos);
+    assert!(
+        combined_text.ends_with(&format!("\n\n{DRILL_DOWN_HINT}\n")),
+        "unexpected ending:\n{combined_text}"
     );
 }
 
 #[test]
-fn library_crate_routes_to_all_library_sections_and_not_app_error() {
+fn library_crate_routes_to_library_topics_and_expands_with_flag() {
     let repo = fixture("lib-crate");
+    let manifest = repo.join("Cargo.toml");
     for args in [
         &["route", "--repo", path_arg(&repo), "--json"][..],
-        &[
-            "route",
-            "--file",
-            path_arg(&repo.join("Cargo.toml")),
-            "--json",
-        ][..],
+        &["route", "--file", path_arg(&manifest), "--json"][..],
     ] {
         let doc = json_doc(&run(args));
         assert_baseline(&doc);
+        let entries = selected(&doc);
+        assert!(
+            entries.len() <= 10,
+            "expected at most 10 selected guidelines, got {}",
+            entries.len()
+        );
+        assert_empty(entries);
+
+        let topic_entries = topics(&doc);
+        assert_eq!(slugs(topic_entries), LIBRARY_TOPIC_SLUGS);
+        for topic in topic_entries {
+            assert_json_keys(topic, &["count", "reasons", "slug", "title"]);
+            assert_eq!(
+                reasons(topic),
+                ["package has a library target, so library guidelines apply"]
+            );
+        }
+        assert_eq!(
+            find_topic(topic_entries, "libraries-building-guidelines")["title"].as_str(),
+            Some("Libraries / Building Guidelines")
+        );
+        assert_eq!(
+            find_topic(topic_entries, "libraries-building-guidelines")["count"].as_u64(),
+            Some(3)
+        );
+        assert_eq!(
+            find_topic(topic_entries, "libraries-interoperability-guidelines")["count"].as_u64(),
+            Some(7)
+        );
+        assert_eq!(
+            find_topic(topic_entries, "libraries-resilience-guidelines")["count"].as_u64(),
+            Some(9)
+        );
+        assert_eq!(
+            find_topic(topic_entries, "libraries-ux-guidelines")["count"].as_u64(),
+            Some(14)
+        );
+    }
+
+    for args in [
+        &["route", "--repo", path_arg(&repo), "--expand", "--json"][..],
+        &["route", "--file", path_arg(&manifest), "--expand", "--json"][..],
+    ] {
+        let doc = json_doc(&run(args));
+        assert_baseline(&doc);
+        assert_empty(topics(&doc));
         let entries = selected(&doc);
         let entry_ids = ids(entries);
         assert!(entry_ids.contains(&"M-OOBE"));
@@ -216,19 +338,46 @@ fn library_crate_routes_to_all_library_sections_and_not_app_error() {
 }
 
 #[test]
-fn binary_only_crate_routes_to_app_error_and_not_library_sections() {
+fn binary_only_crate_routes_to_application_topic_and_expands_to_app_error() {
     let repo = fixture("bin-crate");
+    let manifest = repo.join("Cargo.toml");
     for args in [
         &["route", "--repo", path_arg(&repo), "--json"][..],
-        &[
-            "route",
-            "--file",
-            path_arg(&repo.join("Cargo.toml")),
-            "--json",
-        ][..],
+        &["route", "--file", path_arg(&manifest), "--json"][..],
     ] {
         let doc = json_doc(&run(args));
         assert_baseline(&doc);
+        assert_empty(selected(&doc));
+
+        let topic_entries = topics(&doc);
+        assert_eq!(slugs(topic_entries), ["application-guidelines"]);
+        let app_topic = find_topic(topic_entries, "application-guidelines");
+        assert_json_keys(app_topic, &["count", "reasons", "slug", "title"]);
+        assert_eq!(app_topic["title"].as_str(), Some("Application Guidelines"));
+        assert_eq!(app_topic["count"].as_u64(), Some(3));
+        assert_eq!(
+            reasons(app_topic),
+            ["package has only a binary target, so application guidelines apply"]
+        );
+    }
+
+    let list_doc: Value = serde_json::from_str(&stdout(&run(&[
+        "list",
+        "--topic",
+        "application-guidelines",
+        "--json",
+    ])))
+    .expect("list JSON is valid");
+    let list_ids = ids(list_doc.as_array().expect("list JSON is an array"));
+    assert_eq!(list_ids, ["M-APP-ERROR", "M-MIMALLOC-APPS", "M-TARGET-CPU"]);
+
+    for args in [
+        &["route", "--repo", path_arg(&repo), "--expand", "--json"][..],
+        &["route", "--file", path_arg(&manifest), "--expand", "--json"][..],
+    ] {
+        let doc = json_doc(&run(args));
+        assert_baseline(&doc);
+        assert_empty(topics(&doc));
         let entries = selected(&doc);
         assert_eq!(
             ids(entries),
@@ -249,32 +398,56 @@ fn manifest_tables_and_mixed_crate_follow_library_precedence() {
         "[package]\nname = \"only-lib\"\n\n[lib]\npath = \"custom.rs\"\n",
     );
     let lib_doc = json_doc(&run(&["route", "--file", path_arg(&lib_table), "--json"]));
-    assert!(ids(selected(&lib_doc)).contains(&"M-OOBE"));
-    assert!(!ids(selected(&lib_doc)).contains(&"M-APP-ERROR"));
+    assert_eq!(slugs(topics(&lib_doc)), LIBRARY_TOPIC_SLUGS);
 
     let bin_table = dir.write(
         "bin-table/Cargo.toml",
         "[package]\nname = \"only-bin\"\n\n[[bin]]\nname = \"only-bin\"\npath = \"custom.rs\"\n",
     );
     let bin_doc = json_doc(&run(&["route", "--file", path_arg(&bin_table), "--json"]));
-    assert!(ids(selected(&bin_doc)).contains(&"M-APP-ERROR"));
-    assert!(!ids(selected(&bin_doc)).contains(&"M-OOBE"));
+    assert_eq!(slugs(topics(&bin_doc)), ["application-guidelines"]);
 
     let mixed_dir = dir.path.join("mixed");
     dir.write("mixed/Cargo.toml", "[package]\nname = \"mixed\"\n");
     dir.write("mixed/src/lib.rs", "pub fn ok() {}\n");
     dir.write("mixed/src/main.rs", "fn main() {}\n");
     let mixed_doc = json_doc(&run(&["route", "--repo", path_arg(&mixed_dir), "--json"]));
-    assert!(ids(selected(&mixed_doc)).contains(&"M-OOBE"));
-    assert!(!ids(selected(&mixed_doc)).contains(&"M-APP-ERROR"));
+    assert_eq!(slugs(topics(&mixed_doc)), LIBRARY_TOPIC_SLUGS);
 }
 
 #[test]
-fn proc_macro_fixture_routes_to_macros_section() {
+fn proc_macro_fixture_routes_to_macros_topic_and_expands() {
     let repo = fixture("proc-macro-crate");
     let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
     assert_baseline(&doc);
-    let entries = selected(&doc);
+    assert_empty(selected(&doc));
+    let topic_entries = topics(&doc);
+    assert_eq!(
+        slugs(topic_entries),
+        [
+            "macros-guidelines",
+            "libraries-building-guidelines",
+            "libraries-interoperability-guidelines",
+            "libraries-resilience-guidelines",
+            "libraries-ux-guidelines",
+        ]
+    );
+    assert!(
+        reasons(find_topic(topic_entries, "macros-guidelines"))
+            .iter()
+            .any(|reason| reason.contains("proc-macro = true"))
+    );
+
+    let expanded = json_doc(&run(&[
+        "route",
+        "--repo",
+        path_arg(&repo),
+        "--expand",
+        "--json",
+    ]));
+    assert_baseline(&expanded);
+    assert_empty(topics(&expanded));
+    let entries = selected(&expanded);
     assert!(ids(entries).contains(&"M-PROC-IMPL"));
     assert!(
         reasons(find_entry(entries, "M-PROC-IMPL"))
@@ -284,12 +457,75 @@ fn proc_macro_fixture_routes_to_macros_section() {
 }
 
 #[test]
-fn workspace_fixture_covers_signals_and_sorts_by_reason_count_then_order() {
+fn workspace_fixture_sorts_topics_and_keeps_guideline_entries() {
     let repo = fixture("workspace-repo");
     let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
     assert_baseline(&doc);
+
+    let topic_entries = topics(&doc);
+    assert_eq!(
+        slugs(topic_entries),
+        [
+            "libraries-building-guidelines",
+            "application-guidelines",
+            "ffi-guidelines",
+            "macros-guidelines",
+            "project-guidelines",
+            "libraries-interoperability-guidelines",
+            "libraries-resilience-guidelines",
+            "libraries-ux-guidelines",
+        ]
+    );
+    assert_eq!(
+        reasons(find_topic(topic_entries, "libraries-building-guidelines")).len(),
+        3
+    );
+    let topic_counts: Vec<usize> = topic_entries
+        .iter()
+        .map(|topic| reasons(topic).len())
+        .collect();
+    assert_eq!(topic_counts, [3, 1, 1, 1, 1, 1, 1, 1]);
+
+    // Specific guideline rules stay in `selected`, even when their section is
+    // also present in `topics` (e.g., `M-AVOID-STATICS` in resilience).
     let entries = selected(&doc);
     let entry_ids = ids(entries);
+    assert_eq!(
+        entry_ids,
+        [
+            "M-TAUTOLOGICAL-TESTS",
+            "M-INTEGRATION-TESTS",
+            "M-TEST-UTIL",
+            "M-PANIC-CONTINUATION",
+            "M-PANIC-IS-STOP",
+            "M-PANIC-MESSAGE",
+            "M-PANIC-ON-BUG",
+            "M-YIELD-POINTS",
+            "M-AVOID-STATICS",
+        ]
+    );
+    assert_eq!(reasons(find_entry(entries, "M-INTEGRATION-TESTS")).len(), 2);
+    assert_eq!(reasons(find_entry(entries, "M-AVOID-STATICS")).len(), 1);
+    assert!(
+        slugs(topic_entries).contains(&"libraries-resilience-guidelines"),
+        "expected resilience topic alongside M-AVOID-STATICS"
+    );
+}
+
+#[test]
+fn workspace_fixture_expand_restores_guideline_expansion() {
+    let repo = fixture("workspace-repo");
+    let expanded = json_doc(&run(&[
+        "route",
+        "--repo",
+        path_arg(&repo),
+        "--expand",
+        "--json",
+    ]));
+    assert_baseline(&expanded);
+    assert_empty(topics(&expanded));
+    let expanded_entries = selected(&expanded);
+    let expanded_ids = ids(expanded_entries);
 
     // Every signal present in the workspace fixture selects its target.
     for expected in [
@@ -308,29 +544,47 @@ fn workspace_fixture_covers_signals_and_sorts_by_reason_count_then_order() {
         "M-APP-ERROR",
     ] {
         assert!(
-            entry_ids.contains(&expected),
-            "missing {expected} in {entry_ids:?}"
+            expanded_ids.contains(&expected),
+            "missing {expected} in {expanded_ids:?}"
         );
     }
 
-    // `M-FEATURES-ADDITIVE`, `M-OOBE`, and `M-SYS-CRATES` each get 3 reasons
-    // (library target, [features], and -sys name), so they rank ahead of
-    // 2-reason and 1-reason entries.
-    assert_eq!(reasons(find_entry(entries, "M-FEATURES-ADDITIVE")).len(), 3);
-    assert_eq!(reasons(find_entry(entries, "M-OOBE")).len(), 3);
-    assert_eq!(reasons(find_entry(entries, "M-SYS-CRATES")).len(), 3);
-    assert_eq!(reasons(find_entry(entries, "M-INTEGRATION-TESTS")).len(), 3);
-    assert_eq!(reasons(find_entry(entries, "M-TEST-UTIL")).len(), 3);
-    assert_eq!(reasons(find_entry(entries, "M-AVOID-STATICS")).len(), 2);
-    assert_eq!(reasons(find_entry(entries, "M-CARGO-WORKSPACE")).len(), 1);
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-FEATURES-ADDITIVE")).len(),
+        3
+    );
+    assert_eq!(reasons(find_entry(expanded_entries, "M-OOBE")).len(), 3);
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-SYS-CRATES")).len(),
+        3
+    );
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-INTEGRATION-TESTS")).len(),
+        3
+    );
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-TEST-UTIL")).len(),
+        3
+    );
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-AVOID-STATICS")).len(),
+        2
+    );
+    assert_eq!(
+        reasons(find_entry(expanded_entries, "M-CARGO-WORKSPACE")).len(),
+        1
+    );
 
-    let counts: Vec<usize> = entries.iter().map(|entry| reasons(entry).len()).collect();
+    let counts: Vec<usize> = expanded_entries
+        .iter()
+        .map(|entry| reasons(entry).len())
+        .collect();
     assert!(
         counts.windows(2).all(|pair| pair[0] >= pair[1]),
         "entries are not sorted by descending reason count: {counts:?}"
     );
     assert_eq!(
-        &entry_ids[..5],
+        &expanded_ids[..5],
         [
             "M-FEATURES-ADDITIVE",
             "M-OOBE",
@@ -345,6 +599,7 @@ fn workspace_fixture_covers_signals_and_sorts_by_reason_count_then_order() {
 fn task_text_routes_through_search_without_stop_word_noise() {
     let doc = json_doc(&run(&["route", "--task", "write a proc macro", "--json"]));
     assert_baseline(&doc);
+    assert_empty(topics(&doc));
     let entries = selected(&doc);
     assert_eq!(entries.len(), 5);
     assert!(
@@ -360,11 +615,25 @@ fn task_text_routes_through_search_without_stop_word_noise() {
 }
 
 #[test]
-fn task_matching_baseline_guideline_keeps_entry_in_both_lists() {
+fn task_matching_baseline_or_topic_guideline_keeps_entry_in_selected() {
     let doc = json_doc(&run(&["route", "--task", "magic values", "--json"]));
     assert_baseline(&doc);
+    assert_empty(topics(&doc));
     assert!(ids(selected(&doc)).contains(&"M-DOCUMENTED-MAGIC"));
     assert!(ids(baseline(&doc)).contains(&"M-DOCUMENTED-MAGIC"));
+
+    let bin_repo = fixture("bin-crate");
+    let overlap = json_doc(&run(&[
+        "route",
+        "--task",
+        "app error",
+        "--repo",
+        path_arg(&bin_repo),
+        "--json",
+    ]));
+    assert_baseline(&overlap);
+    assert!(ids(selected(&overlap)).contains(&"M-APP-ERROR"));
+    assert_eq!(slugs(topics(&overlap)), ["application-guidelines"]);
 }
 
 #[test]
@@ -384,6 +653,7 @@ fn multiple_file_flags_combine_signals() {
         "--json",
     ]));
     assert_baseline(&doc);
+    assert_empty(topics(&doc));
     let entry_ids = ids(selected(&doc));
     assert!(entry_ids.contains(&"M-YIELD-POINTS"));
     assert!(entry_ids.contains(&"M-PANIC-IS-STOP"));
@@ -404,13 +674,24 @@ fn readme_route_examples_succeed() {
         "stderr: {}",
         stderr(&task_repo)
     );
-    assert!(stdout(&task_repo).contains("## Selected"));
+    assert!(stdout(&task_repo).contains("## Selected guidelines"));
+    assert!(stdout(&task_repo).contains("## Selected topics"));
     assert!(stdout(&task_repo).contains("## Baseline"));
 
     let file = run(&["route", "--file", "src/lib.rs"]);
     assert_eq!(file.status.code(), Some(0), "stderr: {}", stderr(&file));
-    assert!(stdout(&file).contains("## Selected"));
     assert!(stdout(&file).contains("## Baseline"));
+
+    let expanded = run(&["route", "--repo", ".", "--expand"]);
+    assert_eq!(
+        expanded.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&expanded)
+    );
+    assert!(stdout(&expanded).contains("## Selected guidelines"));
+    assert!(!stdout(&expanded).contains("## Selected topics"));
+    assert!(stdout(&expanded).contains("## Baseline"));
 }
 
 #[test]
@@ -453,11 +734,17 @@ fn no_inputs_is_a_clap_usage_error_and_help_has_no_color() {
         "--task <TEXT>",
         "--file <PATH>",
         "--repo <DIR>",
+        "--expand",
         "Example:\n  msrust route --file src/lib.rs",
     ] {
         assert!(text.contains(expected), "help missing {expected}:\n{text}");
     }
     assert!(!text.contains('\u{1b}'));
+
+    let expand_only = run(&["route", "--expand"]);
+    assert_eq!(expand_only.status.code(), Some(2));
+    assert_eq!(stdout(&expand_only), "");
+    assert!(stderr(&expand_only).contains("--task"));
 }
 
 #[test]
@@ -474,7 +761,8 @@ fn repo_walk_skips_target_hidden_dirs_and_oversized_files() {
 
     let doc = json_doc(&run(&["route", "--repo", path_arg(&dir.path), "--json"]));
     assert_baseline(&doc);
-    assert!(selected(&doc).is_empty(), "got: {:?}", selected(&doc));
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
 }
 
 #[cfg(unix)]
@@ -494,7 +782,8 @@ fn repo_walk_skips_file_and_directory_symlinks() {
 
     let doc = json_doc(&run(&["route", "--repo", path_arg(&dir.path), "--json"]));
     assert_baseline(&doc);
-    assert!(selected(&doc).is_empty(), "got: {:?}", selected(&doc));
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
 }
 
 #[test]
@@ -521,5 +810,6 @@ fn repo_walk_caps_rs_files_at_2000_and_warns_on_stderr() {
         stderr(&capped)
     );
     let doc: Value = serde_json::from_str(&stdout(&capped)).expect("valid JSON");
-    assert!(selected(&doc).is_empty(), "2001st file should be skipped");
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
 }

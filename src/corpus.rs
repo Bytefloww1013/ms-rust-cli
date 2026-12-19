@@ -144,7 +144,9 @@ impl Corpus {
     /// when no next non-blank line exists. Any other `---` line is body text.
     /// A level-1 heading after the first separator starts a section. Headings
     /// inside fenced code blocks are ignored, and a section with no guideline
-    /// headings is kept with an empty guideline list.
+    /// headings is kept with an empty guideline list. When two headings use
+    /// the same guideline id, the first definition wins for lookup while both
+    /// records remain in the section list.
     ///
     /// # Examples
     ///
@@ -167,7 +169,9 @@ impl Corpus {
             let section = parse_section(&title, &block);
             let section_idx = sections.len();
             for (guideline_idx, guideline) in section.guidelines.iter().enumerate() {
-                index.insert(guideline.id.clone(), (section_idx, guideline_idx));
+                index
+                    .entry(guideline.id.clone())
+                    .or_insert((section_idx, guideline_idx));
             }
             sections.push(section);
         }

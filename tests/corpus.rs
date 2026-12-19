@@ -340,6 +340,34 @@ Third body.
 }
 
 #[test]
+fn duplicate_guideline_ids_keep_first_definition_for_lookup() {
+    let text = "\
+# Duplicate Test
+
+---
+
+# Section
+
+## First copy (M-DUP) { #M-DUP }
+
+<why>first reason</why>
+
+First body.
+
+## Second copy (M-DUP) { #M-DUP }
+
+<why>second reason</why>
+
+Second body.
+";
+    let parsed = Corpus::parse(text);
+    assert_eq!(parsed.guidelines().count(), 2);
+    let found = parsed.guideline("M-DUP").expect("duplicate id exists");
+    assert_eq!(found.title, "First copy");
+    assert_eq!(found.why, "first reason");
+}
+
+#[test]
 fn parser_does_not_open_fence_on_backtick_info_string() {
     let text = "---\n\n# Test Section\n\n\
         ## Rule (M-RULE) { #M-RULE }\n\n<why>reason</why>\n\n\

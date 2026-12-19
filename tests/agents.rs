@@ -146,9 +146,12 @@ fn agents_write_creates_missing_file_and_is_idempotent() {
     let first = run(&["agents", "--write", path]);
     assert_eq!(first.status.code(), Some(0));
     assert_eq!(stderr(&first), "");
+    assert_eq!(
+        stdout(&first),
+        format!("Wrote agent instructions to {path}\n")
+    );
 
     let expected_block = stdout(&run(&["agents"]));
-    assert_eq!(stdout(&first), expected_block);
     let expected = format!(
         "<!-- msrust:start -->\n{}\n<!-- msrust:end -->\n",
         expected_block.trim_end_matches('\n')
@@ -163,7 +166,36 @@ fn agents_write_creates_missing_file_and_is_idempotent() {
     let second = run(&["agents", "--write", path]);
     assert_eq!(second.status.code(), Some(0));
     assert_eq!(stderr(&second), "");
+    assert_eq!(
+        stdout(&second),
+        format!("Wrote agent instructions to {path}\n")
+    );
     assert_eq!(fs::read(&file).expect("reads updated file"), after_first);
+}
+
+#[test]
+fn agents_write_json_reports_written_path() {
+    let dir = TestDir::new("write-json");
+    let file = dir.file("AGENTS.md");
+    let path = path_arg(&file);
+
+    let output = run(&["agents", "--write", path, "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), "");
+
+    let document: serde_json::Value =
+        serde_json::from_str(&stdout(&output)).expect("stdout is one JSON document");
+    let object = document.as_object().expect("JSON output is an object");
+    assert_eq!(object.len(), 1);
+    assert_eq!(
+        object.get("written").and_then(serde_json::Value::as_str),
+        Some(path)
+    );
+    assert!(
+        fs::read(&file)
+            .expect("reads created file")
+            .starts_with(b"<!-- msrust:start -->")
+    );
 }
 
 #[test]
@@ -212,7 +244,7 @@ fn agents_write_appends_block_without_trailing_newline() {
 fn agents_write_replaces_old_block_and_preserves_outside_bytes() {
     let dir = TestDir::new("replace");
     let file = dir.file("AGENTS.md");
-    let before = b"# Agents\r\n\r\nBefore marker: \xe2\x9c\x93\r\n".to_vec();
+    let before = b"# Agents\r\n\r\nBefore marker: \xff\xe2\x9c\x93\r\n".to_vec();
     let after = b"\r\nAfter marker: keep bytes.\r\n".to_vec();
     let mut original = Vec::new();
     original.extend_from_slice(&before);
@@ -257,4 +289,180 @@ fn agents_write_rejects_unmatched_markers_without_changing_file() {
     assert_eq!(stdout(&output), "");
     assert!(stderr(&output).contains("start marker has no end marker"));
     assert_eq!(fs::read(&file).expect("reads unchanged file"), original);
+}
+
+fn assert_write_rejected(file: &Path, original: &[u8], expected_error: &str) {
+    let output = run(&["agents", "--write", path_arg(file)]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    let error = stderr(&output);
+    assert!(error.contains(expected_error), "stderr: {error}");
+    assert!(error.contains(path_arg(file)), "stderr: {error}");
+    assert_eq!(fs::read(file).expect("reads unchanged file"), original);
+}
+
+#[test]
+fn agents_write_ignores_inline_backticked_markers() {
+    let dir = TestDir::new("inline-markers");
+    let file = dir.file("README.md");
+    let original = b"# Project\n\nPlace the block between `<!-- msrust:start -->` and `<!-- msrust:end -->` markers.\n".to_vec();
+    fs::write(&file, &original).expect("writes seed file");
+
+    let output = run(&["agents", "--write", path_arg(&file)]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), "");
+
+    let after = fs::read(&file).expect("reads updated file");
+    assert!(after.starts_with(&original));
+    let remainder =
+        String::from_utf8(after[original.len()..].to_vec()).expect("appended text is UTF-8");
+    assert!(remainder.starts_with("\n<!-- msrust:start -->\n"));
+    assert!(remainder.ends_with("<!-- msrust:end -->\n"));
+}
+
+#[test]
+fn agents_write_rejects_duplicated_markers_without_changing_file() {
+    let dir = TestDir::new("duplicated");
+    let two_pairs = b"<!-- msrust:start -->\nold\n<!-- msrust:end -->\n<!-- msrust:start -->\nold\n<!-- msrust:end -->\n".to_vec();
+    let file = dir.file("two-pairs.md");
+    fs::write(&file, &two_pairs).expect("writes seed file");
+    assert_write_rejected(&file, &two_pairs, "duplicate start marker");
+
+    let two_ends =
+        b"<!-- msrust:start -->\nold\n<!-- msrust:end -->\n<!-- msrust:end -->\n".to_vec();
+    let file = dir.file("two-ends.md");
+    fs::write(&file, &two_ends).expect("writes seed file");
+    assert_write_rejected(&file, &two_ends, "duplicate end marker");
+}
+
+#[test]
+fn agents_write_rejects_end_marker_before_start() {
+    let dir = TestDir::new("reversed");
+    let file = dir.file("AGENTS.md");
+    let original = b"<!-- msrust:end -->\nold\n<!-- msrust:start -->\n".to_vec();
+    fs::write(&file, &original).expect("writes seed file");
+
+    assert_write_rejected(&file, &original, "end marker comes before start marker");
+}
+
+#[test]
+fn agents_write_rejects_trailing_unclosed_start_marker() {
+    let dir = TestDir::new("trailing-start");
+    let file = dir.file("AGENTS.md");
+    let original =
+        b"# Agents\n\n<!-- msrust:start -->\nold\n<!-- msrust:end -->\n\n<!-- msrust:start -->\n"
+            .to_vec();
+    fs::write(&file, &original).expect("writes seed file");
+
+    assert_write_rejected(&file, &original, "duplicate start marker");
+}
+
+#[test]
+fn agents_write_rejects_unmatched_end_marker() {
+    let dir = TestDir::new("unmatched-end");
+    let file = dir.file("AGENTS.md");
+    let original = b"# Agents\n\n<!-- msrust:end -->\n".to_vec();
+    fs::write(&file, &original).expect("writes seed file");
+
+    assert_write_rejected(&file, &original, "end marker has no start marker");
+}
+
+#[cfg(unix)]
+#[test]
+fn agents_write_updates_symlink_target_and_keeps_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new("symlink");
+    let target = dir.file("AGENTS.md");
+    let link = dir.file("CLAUDE.md");
+    let original = b"# Agents\n".to_vec();
+    fs::write(&target, &original).expect("writes target file");
+    symlink("AGENTS.md", &link).expect("creates symlink");
+
+    let output = run(&["agents", "--write", path_arg(&link)]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), "");
+    assert_eq!(
+        stdout(&output),
+        format!("Wrote agent instructions to {}\n", path_arg(&link))
+    );
+
+    let metadata = fs::symlink_metadata(&link).expect("reads symlink metadata");
+    assert!(metadata.file_type().is_symlink(), "symlink was replaced");
+    assert_eq!(
+        fs::read_link(&link).expect("reads symlink"),
+        PathBuf::from("AGENTS.md")
+    );
+    let after = fs::read(&target).expect("reads target file");
+    assert!(after.starts_with(&original));
+    let text = String::from_utf8(after).expect("target file is UTF-8");
+    assert!(text.contains("<!-- msrust:start -->"));
+    assert!(text.contains("<!-- msrust:end -->"));
+}
+
+#[cfg(unix)]
+#[test]
+fn agents_write_rejects_broken_symlink_without_touching_it() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new("broken-symlink");
+    let link = dir.file("BROKEN.md");
+    symlink("missing-target.md", &link).expect("creates broken symlink");
+
+    let output = run(&["agents", "--write", path_arg(&link)]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    let error = stderr(&output);
+    assert!(error.contains("cannot resolve symlink"), "stderr: {error}");
+    assert!(error.contains(path_arg(&link)), "stderr: {error}");
+
+    let metadata = fs::symlink_metadata(&link).expect("reads symlink metadata");
+    assert!(
+        metadata.file_type().is_symlink(),
+        "broken symlink was replaced"
+    );
+    assert_eq!(
+        fs::read_link(&link).expect("reads symlink"),
+        PathBuf::from("missing-target.md")
+    );
+    assert!(!dir.file("missing-target.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn agents_write_preserves_existing_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("permissions");
+    let file = dir.file("AGENTS.md");
+    fs::write(&file, b"# Agents\n").expect("writes seed file");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("sets permissions");
+
+    let output = run(&["agents", "--write", path_arg(&file)]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), "");
+
+    let mode = fs::metadata(&file)
+        .expect("reads metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn agents_write_appends_after_crlf_blank_line_without_extra_separator() {
+    let dir = TestDir::new("append-crlf");
+    let file = dir.file("AGENTS.md");
+    let original = b"# Agents\r\n\r\n".to_vec();
+    fs::write(&file, &original).expect("writes seed file");
+
+    let output = run(&["agents", "--write", path_arg(&file)]);
+    assert_eq!(output.status.code(), Some(0));
+    let after = fs::read(&file).expect("reads appended file");
+    assert!(after.starts_with(&original));
+    let remainder =
+        String::from_utf8(after[original.len()..].to_vec()).expect("appended text is UTF-8");
+    assert!(remainder.starts_with("<!-- msrust:start -->\n"));
+    assert!(remainder.ends_with("<!-- msrust:end -->\n"));
 }

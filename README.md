@@ -76,7 +76,7 @@ Print the instruction block for an `AGENTS.md` or `CLAUDE.md` file. Pass
 `--write` to place the block between `<!-- msrust:start -->` and
 `<!-- msrust:end -->` markers in a file. A file without markers gets the block
 appended. A file with an old block keeps its text outside the markers. A
-missing file is created.
+missing file is created. `--write` prints a confirmation naming the file.
 
 ```bash
 msrust agents
@@ -98,8 +98,8 @@ msrust info --license
 ## JSON contract
 
 Every command accepts `--json` and prints one JSON document to stdout. `agents`
-prints the Markdown block as a JSON string. `info --license` conflicts with
-`--json`.
+prints the Markdown block as a JSON string, and `agents --write <file>` prints
+an object `{"written": string}`. `info --license` conflicts with `--json`.
 
 The data commands use these object fields:
 

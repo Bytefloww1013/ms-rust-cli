@@ -425,15 +425,11 @@ fn parse_guideline(
     }
 
     let body_lines = &content[pos..];
-    let start = body_lines
-        .iter()
-        .position(|line| !line.trim().is_empty())
-        .unwrap_or(body_lines.len());
     let end = body_lines
         .iter()
         .rposition(|line| !line.trim().is_empty())
-        .map_or(start, |last| last + 1);
-    let body = body_lines[start..end].join("\n");
+        .map_or(0, |last| last + 1);
+    let body = body_lines[..end].join("\n");
 
     Guideline {
         id,

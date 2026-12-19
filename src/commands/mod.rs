@@ -7,6 +7,12 @@ pub mod topics;
 use crate::corpus::{Corpus, Section};
 use crate::error::CliError;
 
+/// Maximum number of nearby names shown in a not-found error.
+///
+/// Five keeps stderr concise for agents and humans while still covering common
+/// typos and close section names.
+const MAX_SUGGESTIONS: usize = 5;
+
 /// Find a section by its slug, ignoring case and an optional `-guidelines` suffix.
 pub(crate) fn section_by_slug<'a>(corpus: &'a Corpus, query: &str) -> Option<&'a Section> {
     let wanted = query.trim().to_lowercase();
@@ -80,7 +86,7 @@ fn rank_names(names: impl Iterator<Item = String>, query: &str) -> Vec<String> {
         })
         .collect();
     candidates.sort();
-    candidates.truncate(5);
+    candidates.truncate(MAX_SUGGESTIONS);
     candidates.into_iter().map(|item| item.name).collect()
 }
 
@@ -137,7 +143,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::suggestions;
+    use super::{MAX_SUGGESTIONS, suggestions};
     use crate::corpus::corpus;
 
     #[test]
@@ -181,5 +187,6 @@ mod tests {
                 .iter()
                 .any(|name| name == "M-OOBE")
         );
+        assert_eq!(suggestions(corpus(), "M-NOPE").len(), MAX_SUGGESTIONS);
     }
 }

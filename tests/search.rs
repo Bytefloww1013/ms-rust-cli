@@ -66,7 +66,7 @@ fn ranking_finds_app_error_for_error_handling_application() {
         .collect();
     assert_eq!(
         top,
-        ["M-APP-ERROR", "M-FROM-ERROR", "M-ERRORS-CANONICAL-STRUCTS"]
+        ["M-APP-ERROR", "M-ERRORS-CANONICAL-STRUCTS", "M-FROM-ERROR"]
     );
 }
 
@@ -180,7 +180,7 @@ fn search_options_limit_and_topic_scope_results() {
         },
     );
     let ids: Vec<&str> = topic.iter().map(|hit| hit.guideline.id.as_str()).collect();
-    assert_eq!(ids.first().copied(), Some("M-FROM-ERROR"));
+    assert_eq!(ids.first().copied(), Some("M-ERRORS-CANONICAL-STRUCTS"));
     assert!(
         topic
             .iter()
@@ -240,7 +240,7 @@ fn search_command_finds_app_error_for_error_handling_application() {
     let top = hit_ids(&text).into_iter().take(3).collect::<Vec<_>>();
     assert_eq!(
         top,
-        ["M-APP-ERROR", "M-FROM-ERROR", "M-ERRORS-CANONICAL-STRUCTS"]
+        ["M-APP-ERROR", "M-ERRORS-CANONICAL-STRUCTS", "M-FROM-ERROR"]
     );
 }
 

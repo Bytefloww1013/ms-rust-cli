@@ -313,7 +313,7 @@ fn exact_id_matches(query: &str) -> HashSet<GuidelineId> {
         .collect()
 }
 
-/// Strip simple English plural, `ing`, and `ed` suffixes.
+/// Strip simple English plural, `ing`, and `ed` suffixes and normalize silent `e`.
 fn stem(token: &str) -> String {
     let mut stem = token;
     if stem.ends_with("ies") && stem.len() > 4 {
@@ -332,17 +332,42 @@ fn stem(token: &str) -> String {
     } else if stem.ends_with('s') && !stem.ends_with("ss") && stem.len() > 3 {
         stem = &stem[..stem.len() - 1];
     }
-    if let Some(base) = stem.strip_suffix("ing")
+    let stem = if let Some(base) = stem.strip_suffix("ing")
         && base.len() > 2
     {
-        return base.to_owned();
-    }
-    if let Some(base) = stem.strip_suffix("ed")
+        collapse_doubled_consonant(base)
+    } else if let Some(base) = stem.strip_suffix("ed")
         && base.len() > 2
+    {
+        collapse_doubled_consonant(base)
+    } else {
+        stem
+    };
+    if let Some(base) = stem.strip_suffix('e')
+        && stem.len() > 3
+        && !stem.ends_with("ee")
     {
         return base.to_owned();
     }
     stem.to_owned()
+}
+
+/// Collapse a trailing doubled consonant except `l`, `s`, and `z`.
+fn collapse_doubled_consonant(stem: &str) -> &str {
+    let bytes = stem.as_bytes();
+    if bytes.len() < 2 {
+        return stem;
+    }
+    let last = bytes[bytes.len() - 1].to_ascii_lowercase();
+    let previous = bytes[bytes.len() - 2].to_ascii_lowercase();
+    let is_doubled_consonant = last == previous
+        && last.is_ascii_alphabetic()
+        && !matches!(last, b'a' | b'e' | b'i' | b'o' | b'u' | b'l' | b's' | b'z');
+    if is_doubled_consonant {
+        &stem[..stem.len() - 1]
+    } else {
+        stem
+    }
 }
 
 #[cfg(test)]
@@ -367,6 +392,18 @@ mod tests {
         assert_eq!(stem("classes"), "class");
         assert_eq!(stem("handling"), "handl");
         assert_eq!(stem("handled"), "handl");
+    }
+
+    #[test]
+    fn stemmer_collapses_doubled_consonants_and_silent_e() {
+        assert_eq!(stem("logging"), "log");
+        assert_eq!(stem("logging"), stem("log"));
+        assert_eq!(stem("naming"), "nam");
+        assert_eq!(stem("naming"), stem("names"));
+        assert_eq!(stem("handling"), stem("handle"));
+        assert_eq!(stem("cloning"), "clon");
+        assert_eq!(stem("cloning"), stem("clone"));
+        assert_eq!(stem("use"), "use");
     }
 
     #[test]

@@ -10,13 +10,204 @@ use std::path::{Path, PathBuf};
 
 use crate::corpus::Corpus;
 use crate::error::CliError;
-use crate::search::{SearchOptions, matched_query_words, search};
+use crate::search::{SearchOptions, exact_id_matches, matched_query_words, search};
 
 use rules::{RULES, Signal, Target};
 use signals::Manifest;
 
 /// Maximum number of task search hits that route to guidelines.
 const TASK_HITS: usize = 5;
+
+/// Minimum score fraction of the top task hit required to keep a hit.
+///
+/// Guideline ids that the task names are exempt from the floor but still count
+/// as the top hit, so naming an id does not lower the floor for the other hits.
+///
+/// Chosen from the ten-task check: `0.4` keeps related multi-hit groups such
+/// as `M-LOG-OVERHEAD` (0.49) and `M-LOG-NOT-PRINT` (0.42) for `"add logging
+/// to the http client"` and `M-PANIC-ON-BUG` (0.56) for `"managing errors in
+/// libraries"`, while dropping weak tail hits such as `M-OOBE` (0.32),
+/// `M-CARGO-WORKSPACE` (0.16), and `M-UNSOUND` (0.10).
+const TASK_SCORE_RATIO: f64 = 0.4;
+
+/// Minimum absolute search score required to keep a task hit.
+///
+/// In this 90-guideline corpus a single body match scores at most about 4.1
+/// (`BODY_WEIGHT * idf(df=1)`), and repeated body hits on rare terms (`miri`,
+/// `ohno`, `tracing`, `mock`, `clippy`) score 6.08 to 6.59. A single `<why>`
+/// match clears `6.0` only for a word in at most 11 guidelines, and a single
+/// title match only for a word in at most 42. Setting the floor at `6.0` drops
+/// body-only noise such as `"add a CLI flag"` (`M-TEST-UTIL` at 4.94,
+/// `M-LOG-NOT-PRINT` at 4.11) while keeping those rare-term matches.
+const TASK_MIN_SCORE: f64 = 6.0;
+
+/// Generic task verbs and filler ignored only when routing task text.
+///
+/// Kept separate from `search::STOP_WORDS` so explicit `msrust search` queries
+/// keep their existing ranking and acceptance tests.
+///
+/// Listing `new`, `function` and `task` keeps `"add a new subcommand"`,
+/// `"refactor this function"`, `"finish the task"` and `"run the task"` quiet,
+/// at the known cost of `M-LATEST-EDITION` for `"create a new crate"`,
+/// `M-REGULAR-FN` for `"should this be a method or a function"` and
+/// `M-YIELD-POINTS` for `"spawn a task on tokio"`, while `tasks` stays unlisted
+/// so `"spawn tasks on tokio"` and other async work still reach
+/// `M-YIELD-POINTS`.
+const TASK_STOP_WORDS: &[&str] = &[
+    "about",
+    "add",
+    "added",
+    "adding",
+    "adds",
+    "all",
+    "allow",
+    "allows",
+    "also",
+    "any",
+    "around",
+    "avoid",
+    "avoided",
+    "avoiding",
+    "avoids",
+    "better",
+    "bug",
+    "bugs",
+    "change",
+    "changed",
+    "changes",
+    "changing",
+    "check",
+    "checked",
+    "checking",
+    "checks",
+    "clean",
+    "cleaned",
+    "cleaning",
+    "cleans",
+    "cleanup",
+    "code",
+    "create",
+    "created",
+    "creates",
+    "creating",
+    "current",
+    "delete",
+    "deleted",
+    "deletes",
+    "deleting",
+    "ensure",
+    "ensures",
+    "existing",
+    "file",
+    "files",
+    "fix",
+    "fixed",
+    "fixes",
+    "fixing",
+    "fn",
+    "function",
+    "functions",
+    "get",
+    "gets",
+    "getting",
+    "good",
+    "handle",
+    "handled",
+    "handles",
+    "handling",
+    "implement",
+    "implemented",
+    "implementing",
+    "implements",
+    "improve",
+    "improved",
+    "improves",
+    "improving",
+    "issue",
+    "issues",
+    "just",
+    "keep",
+    "keeping",
+    "keeps",
+    "logic",
+    "made",
+    "make",
+    "makes",
+    "making",
+    "manage",
+    "managed",
+    "manages",
+    "managing",
+    "more",
+    "move",
+    "moved",
+    "moves",
+    "moving",
+    "need",
+    "needed",
+    "needs",
+    "new",
+    "old",
+    "only",
+    "out",
+    "over",
+    "part",
+    "project",
+    "refactor",
+    "refactored",
+    "refactoring",
+    "refactors",
+    "remove",
+    "removed",
+    "removes",
+    "removing",
+    "rename",
+    "renamed",
+    "renames",
+    "renaming",
+    "replace",
+    "replaced",
+    "replaces",
+    "replacing",
+    "repo",
+    "repository",
+    "run",
+    "running",
+    "runs",
+    "set",
+    "sets",
+    "setting",
+    "simple",
+    "small",
+    "some",
+    "support",
+    "supported",
+    "supporting",
+    "supports",
+    "task",
+    "thing",
+    "things",
+    "up",
+    "update",
+    "updated",
+    "updates",
+    "updating",
+    "use",
+    "used",
+    "uses",
+    "using",
+    "via",
+    "way",
+    "work",
+    "worked",
+    "working",
+    "works",
+    "write",
+    "writes",
+    "writing",
+    "written",
+    "wrote",
+];
 
 /// Maximum number of `.rs` files read during one repository scan.
 pub(crate) const MAX_RS_FILES: usize = 2000;
@@ -162,21 +353,76 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
     })
 }
 
-/// Add reasons for the top ranked search hits for task text.
+/// Add reasons for ranked task search hits that clear the relevance floor.
+///
+/// A guideline id that the task names is always kept. The top score is taken
+/// over every hit, named ones included, so a named id never lowers the
+/// floor for the other hits.
 fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, Vec<String>>) {
+    let query = filter_task_text(corpus, task);
+    if query.is_empty() {
+        return;
+    }
     let options = SearchOptions {
         limit: TASK_HITS,
         topic: None,
     };
-    for hit in search(corpus, task, &options) {
-        let words = matched_query_words(task, hit.guideline);
-        let reason = if words.is_empty() {
-            format!("task text matches: {}", task.trim())
-        } else {
-            format!("task text matches: {}", words.join(" "))
-        };
+    let hits = search(corpus, &query, &options);
+    let named = exact_id_matches(&query);
+    let top_score = hits.iter().map(|hit| hit.score).reduce(f64::max);
+    let floor = top_score.map_or(TASK_MIN_SCORE, |top| {
+        TASK_MIN_SCORE.max(top * TASK_SCORE_RATIO)
+    });
+    for hit in hits {
+        if !named.contains(&hit.guideline.id) && hit.score < floor {
+            continue;
+        }
+        let words = matched_query_words(&query, hit.guideline);
+        if words.is_empty() {
+            continue;
+        }
+        let reason = format!("task text matches: {}", words.join(" "));
         add_reason(reasons, hit.guideline.id.as_str(), &reason);
     }
+}
+
+/// Drop generic task verbs and filler from `task` before search.
+///
+/// A word that names a guideline id, such as `M-UNSAFE,` or
+/// `static-verification`, reaches [`search`] whole. Any other word is split at
+/// every non-alphanumeric character, as [`search`] tokenizes it, and each piece
+/// that [`TASK_STOP_WORDS`] lists is dropped, so `bug-fix` and `add/fix` drop
+/// entirely and `error-handling` keeps only `error`. A word that loses no piece
+/// reaches [`search`] unchanged. Pieces are compared as written, not by stem,
+/// so `settings` and `tasks` stay in the query.
+fn filter_task_text(corpus: &Corpus, task: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for raw in task.split_whitespace() {
+        let word = raw.trim_matches(|ch: char| !(ch.is_alphanumeric() || ch == '-'));
+        if word.is_empty() {
+            continue;
+        }
+        if corpus.guideline(word).is_some() {
+            kept.push(raw.to_owned());
+            continue;
+        }
+        let lowered = word.to_lowercase();
+        let pieces: Vec<&str> = lowered
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        let survivors: Vec<&str> = pieces
+            .iter()
+            .copied()
+            .filter(|piece| !TASK_STOP_WORDS.contains(piece))
+            .collect();
+        if survivors.len() == pieces.len() {
+            kept.push(raw.to_owned());
+        } else {
+            kept.extend(survivors.into_iter().map(str::to_owned));
+        }
+    }
+    kept.join(" ")
 }
 
 /// Read a file as UTF-8 text, naming the path on failure.

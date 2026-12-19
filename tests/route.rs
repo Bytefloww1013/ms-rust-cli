@@ -605,13 +605,10 @@ fn task_text_routes_through_search_without_stop_word_noise() {
     assert!(
         entries
             .iter()
-            .any(|entry| entry["section"].as_str() == Some("macros-guidelines"))
+            .all(|entry| entry["section"].as_str() == Some("macros-guidelines"))
     );
     let example_entry = find_entry(entries, "M-EXAMPLE-OVER-PROC");
-    assert_eq!(
-        reasons(example_entry),
-        ["task text matches: write proc macro"]
-    );
+    assert_eq!(reasons(example_entry), ["task text matches: proc macro"]);
 }
 
 #[test]
@@ -622,8 +619,18 @@ fn task_reason_managing_errors_in_libraries_stems_and_drops_stop_words() {
         "managing errors in libraries",
         "--json",
     ]));
+    let entries = selected(&doc);
     assert_eq!(
-        reasons(find_entry(selected(&doc), "M-FROM-ERROR")),
+        ids(entries),
+        [
+            "M-APP-ERROR",
+            "M-PANIC-ON-BUG",
+            "M-ERRORS-CANONICAL-STRUCTS",
+            "M-FROM-ERROR",
+        ]
+    );
+    assert_eq!(
+        reasons(find_entry(entries, "M-FROM-ERROR")),
         ["task text matches: errors"]
     );
 }
@@ -631,8 +638,10 @@ fn task_reason_managing_errors_in_libraries_stems_and_drops_stop_words() {
 #[test]
 fn task_reason_cloning_services_includes_stemmed_cloning() {
     let doc = json_doc(&run(&["route", "--task", "cloning services", "--json"]));
+    let entries = selected(&doc);
+    assert_eq!(ids(entries), ["M-SERVICES-CLONE"]);
     assert_eq!(
-        reasons(find_entry(selected(&doc), "M-SERVICES-CLONE")),
+        reasons(find_entry(entries, "M-SERVICES-CLONE")),
         ["task text matches: cloning services"]
     );
 }
@@ -640,8 +649,10 @@ fn task_reason_cloning_services_includes_stemmed_cloning() {
 #[test]
 fn task_reason_feature_gates_includes_stemmed_gates() {
     let doc = json_doc(&run(&["route", "--task", "feature gates", "--json"]));
+    let entries = selected(&doc);
+    assert_eq!(ids(entries), ["M-FEATURES-ADDITIVE", "M-TEST-UTIL"]);
     assert_eq!(
-        reasons(find_entry(selected(&doc), "M-TEST-UTIL")),
+        reasons(find_entry(entries, "M-TEST-UTIL")),
         ["task text matches: feature gates"]
     );
 }
@@ -650,21 +661,242 @@ fn task_reason_feature_gates_includes_stemmed_gates() {
 fn task_reason_m_unsafe_distinguishes_exact_id_from_unsafe_token() {
     let doc = json_doc(&run(&["route", "--task", "M-UNSAFE", "--json"]));
     let entries = selected(&doc);
+    assert_eq!(ids(entries), ["M-UNSAFE-IMPLIES-UB", "M-UNSAFE"]);
     assert_eq!(
         reasons(find_entry(entries, "M-UNSAFE")),
         ["task text matches: m-unsafe"]
     );
-    for id in [
-        "M-UNSAFE-IMPLIES-UB",
-        "M-UNSOUND",
-        "M-FFI-TRANSLATES",
-        "M-ESCAPE-HATCHES",
+    assert_eq!(
+        reasons(find_entry(entries, "M-UNSAFE-IMPLIES-UB")),
+        ["task text matches: unsafe"]
+    );
+}
+
+#[test]
+fn task_noise_add_cli_flag_selects_no_guidelines_and_prints_note() {
+    let text_out = run(&["route", "--task", "add a CLI flag"]);
+    assert_eq!(text_out.status.code(), Some(0));
+    let warn = stderr(&text_out);
+    assert_eq!(warn, "msrust route: no guidelines match the task\n");
+    let text = stdout(&text_out);
+    assert!(!text.contains("## Selected guidelines"));
+    assert!(!text.contains("## Selected topics"));
+    assert!(text.contains("## Baseline"));
+    assert!(!text.contains("M-MIMALLOC-APPS"));
+    assert!(!text.contains("M-TEST-UTIL"));
+
+    let json_out = run(&["route", "--task", "add a CLI flag", "--json"]);
+    assert_eq!(json_out.status.code(), Some(0));
+    assert_eq!(
+        stderr(&json_out),
+        "msrust route: no guidelines match the task\n"
+    );
+    let doc: Value = serde_json::from_str(&stdout(&json_out)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
+}
+
+#[test]
+fn task_noise_generic_verbs_and_filler_select_no_guidelines() {
+    for task in [
+        "fix a bug",
+        "refactor this function",
+        "refactor this code",
+        "fix: bug.",
+        "   ",
     ] {
+        let output = run(&["route", "--task", task]);
+        assert_eq!(output.status.code(), Some(0), "task: {task:?}");
         assert_eq!(
-            reasons(find_entry(entries, id)),
-            ["task text matches: unsafe"],
-            "unexpected reason for {id}"
+            stderr(&output),
+            "msrust route: no guidelines match the task\n",
+            "task: {task:?}"
         );
+        let text = stdout(&output);
+        assert!(!text.contains("## Selected guidelines"), "task: {task:?}");
+        assert!(!text.contains("## Selected topics"), "task: {task:?}");
+        assert!(text.contains("## Baseline"), "task: {task:?}");
+    }
+}
+
+#[test]
+fn task_noise_joined_and_inflected_stop_words_select_no_guidelines() {
+    for task in [
+        "add/fix the code",
+        "quick bug-fix",
+        "code clean-up",
+        "cleaning up the parser",
+        "get the parser working",
+    ] {
+        let output = run(&["route", "--task", task, "--json"]);
+        assert_eq!(output.status.code(), Some(0), "task: {task:?}");
+        assert_eq!(
+            stderr(&output),
+            "msrust route: no guidelines match the task\n",
+            "task: {task:?}"
+        );
+        let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+        assert_baseline(&doc);
+        assert_empty(selected(&doc));
+        assert_empty(topics(&doc));
+    }
+}
+
+#[test]
+fn task_no_match_with_repo_or_file_keeps_signals_and_omits_note() {
+    let bin_repo = fixture("bin-crate");
+    let repo_doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "fix a bug",
+        "--repo",
+        path_arg(&bin_repo),
+        "--json",
+    ]));
+    assert_baseline(&repo_doc);
+    assert_empty(selected(&repo_doc));
+    assert_eq!(slugs(topics(&repo_doc)), ["application-guidelines"]);
+
+    let unsafe_file = fixture("unsafe.rs");
+    let file_doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "refactor this function",
+        "--file",
+        path_arg(&unsafe_file),
+        "--json",
+    ]));
+    assert_baseline(&file_doc);
+    assert_empty(topics(&file_doc));
+    assert_eq!(
+        ids(selected(&file_doc)),
+        ["M-UNSAFE-IMPLIES-UB", "M-UNSAFE", "M-UNSOUND"]
+    );
+}
+
+#[test]
+fn task_add_logging_to_http_client_selects_logging_without_stop_words() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "add logging to the http client",
+        "--json",
+    ]));
+    assert_baseline(&doc);
+    assert_empty(topics(&doc));
+    let entries = selected(&doc);
+    assert_eq!(
+        ids(entries),
+        ["M-LOG-OVERHEAD", "M-LOG-STRUCTURED", "M-LOG-NOT-PRINT"]
+    );
+    assert_eq!(
+        reasons(find_entry(entries, "M-LOG-STRUCTURED")),
+        ["task text matches: logging http"]
+    );
+    assert_eq!(
+        reasons(find_entry(entries, "M-LOG-OVERHEAD")),
+        ["task text matches: logging"]
+    );
+    assert_eq!(
+        reasons(find_entry(entries, "M-LOG-NOT-PRINT")),
+        ["task text matches: logging"]
+    );
+}
+
+#[test]
+fn task_exact_id_with_stop_word_and_punctuation_still_matches() {
+    let doc = json_doc(&run(&["route", "--task", "fix M-UNSAFE,", "--json"]));
+    let entries = selected(&doc);
+    assert_eq!(ids(entries), ["M-UNSAFE-IMPLIES-UB", "M-UNSAFE"]);
+    assert_eq!(
+        reasons(find_entry(entries, "M-UNSAFE")),
+        ["task text matches: m-unsafe"]
+    );
+    assert_eq!(
+        reasons(find_entry(entries, "M-UNSAFE-IMPLIES-UB")),
+        ["task text matches: unsafe"]
+    );
+}
+
+#[test]
+fn task_named_id_is_kept_below_the_relevance_floor() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "write integration tests per M-OOBE",
+        "--json",
+    ]));
+    let entries = selected(&doc);
+    assert!(
+        ids(entries).contains(&"M-OOBE"),
+        "selected: {:?}",
+        ids(entries)
+    );
+    assert_eq!(
+        reasons(find_entry(entries, "M-OOBE")),
+        ["task text matches: m-oobe"]
+    );
+}
+
+#[test]
+fn task_hyphenated_id_is_kept_without_echo_hits() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "static-verification for unsafe code",
+        "--json",
+    ]));
+    let entries = selected(&doc);
+    let selected_ids = ids(entries);
+    assert!(
+        selected_ids.contains(&"M-STATIC-VERIFICATION"),
+        "selected: {selected_ids:?}"
+    );
+    assert!(
+        !selected_ids.contains(&"M-AVOID-STATICS"),
+        "selected: {selected_ids:?}"
+    );
+}
+
+#[test]
+fn task_naming_an_id_does_not_lower_the_floor_for_other_hits() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "set target-cpu for release builds",
+        "--json",
+    ]));
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&"M-TARGET-CPU"),
+        "selected: {selected_ids:?}"
+    );
+    for weak in ["M-SHRINK-TO-FIT", "M-LATEST-EDITION"] {
+        assert!(!selected_ids.contains(&weak), "selected: {selected_ids:?}");
+    }
+}
+
+#[test]
+fn task_naming_ids_selects_exactly_those_ids() {
+    let cases: [(&str, &[&str]); 3] = [
+        ("target-cpu", &["M-TARGET-CPU"]),
+        (
+            "follow M-SERVICES-CLONE for the http client service",
+            &["M-SERVICES-CLONE"],
+        ),
+        (
+            "fix violations of M-REGULAR-FN and M-ISOLATE-DLL-STATE",
+            &["M-REGULAR-FN", "M-ISOLATE-DLL-STATE"],
+        ),
+    ];
+    for (task, expected) in cases {
+        let doc = json_doc(&run(&["route", "--task", task, "--json"]));
+        let mut selected_ids = ids(selected(&doc));
+        selected_ids.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(selected_ids, expected, "task: {task}");
     }
 }
 

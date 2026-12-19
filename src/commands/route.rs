@@ -26,6 +26,12 @@ pub fn run(args: &RouteArgs, corpus: &Corpus) -> Result<Output, CliError> {
             "msrust route: stopped scanning .rs files after {MAX_RS_FILES} files"
         ));
     }
+    let task_only = args.task.is_some() && args.files.is_empty() && args.repo.is_none();
+    let has_selected =
+        result.entries.iter().any(|entry| !entry.baseline) || !result.topics.is_empty();
+    if task_only && !has_selected {
+        write_stderr("msrust route: no guidelines match the task");
+    }
     Ok(Output::Route {
         entries: result.entries,
         topics: result.topics,

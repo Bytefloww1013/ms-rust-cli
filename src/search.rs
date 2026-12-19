@@ -341,7 +341,7 @@ fn query_terms(query: &str) -> Vec<String> {
 /// A bare word without `M-` or a hyphen counts only when it is the sole word
 /// of the query, so ids such as `unsafe` do not pin a guideline above stronger
 /// multi-word matches.
-fn exact_id_matches(query: &str) -> HashSet<GuidelineId> {
+pub(crate) fn exact_id_matches(query: &str) -> HashSet<GuidelineId> {
     let words = exact_id_words(query);
     let single_word = words.len() == 1;
     words

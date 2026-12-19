@@ -1,0 +1,48 @@
+{
+  "$schema": "./schemas/project_structure.schema.json",
+  "schema_version": 1,
+  "contract_version": "1.1.0",
+  "profile": "minimal",
+  "project": "ms-rust-cli",
+  "repo_type": "cli",
+  "visibility": "private",
+  "allowed_top_level": [
+    ".editorconfig",
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "Cargo.lock",
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+    "project_structure.json",
+    "rust-toolchain.toml",
+    "schemas",
+    "scripts",
+    "src",
+    "tests"
+  ],
+  "required": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "README.md",
+    "scripts/verify.sh",
+    "scripts/verify/check_repo.py",
+    ".github/workflows/ci.yml"
+  ],
+  "directories": {
+    "scripts/verify": "Repo contract and verification scripts",
+    "src": "Crate source code",
+    "tests": "Integration tests"
+  },
+  "forbidden_globs": [
+    "*.local.json",
+    ".env",
+    ".idea/*",
+    ".vscode/*",
+    "*.log",
+    "artifacts/*"
+  ]
+}

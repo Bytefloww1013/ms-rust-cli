@@ -1,0 +1,12 @@
+# core
+.env
+.env.*
+!.env.example
+*.local.json
+.DS_Store
+.idea/
+.vscode/
+*.log
+
+# rust
+/target/

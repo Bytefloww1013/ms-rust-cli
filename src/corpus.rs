@@ -23,13 +23,16 @@ pub fn corpus() -> &'static Corpus {
 }
 
 /// Canonical identifier for a guideline, such as `M-APP-ERROR`.
+///
+/// Values always match `M-[A-Z0-9-]+`. Construct one with `GuidelineId::parse`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct GuidelineId(String);
 
 impl GuidelineId {
-    /// Normalize an id to uppercase and add the `M-` prefix when missing.
+    /// Parse an id, normalizing case and adding the `M-` prefix when missing.
     ///
+    /// Returns `None` unless the normalized id matches `M-[A-Z0-9-]+`.
     /// Input such as `m-app-error` or `app-error` becomes `M-APP-ERROR`.
     ///
     /// # Examples
@@ -37,17 +40,19 @@ impl GuidelineId {
     /// ```
     /// use ms_rust_cli::corpus::GuidelineId;
     ///
-    /// assert_eq!(GuidelineId::new("app-error").as_str(), "M-APP-ERROR");
-    /// assert_eq!(GuidelineId::new("M-APP-ERROR").as_str(), "M-APP-ERROR");
+    /// let id = GuidelineId::parse("app-error").expect("valid id");
+    /// assert_eq!(id.as_str(), "M-APP-ERROR");
+    /// assert!(GuidelineId::parse("M-").is_none());
+    /// assert!(GuidelineId::parse("foo bar").is_none());
     /// ```
-    #[must_use]
-    pub fn new(raw: &str) -> Self {
-        let upper = raw.trim().to_ascii_uppercase();
-        if upper.starts_with("M-") {
-            Self(upper)
+    pub fn parse(raw: impl AsRef<str>) -> Option<Self> {
+        let upper = raw.as_ref().trim().to_ascii_uppercase();
+        let normalized = if upper.starts_with("M-") {
+            upper
         } else {
-            Self(format!("M-{upper}"))
-        }
+            format!("M-{upper}")
+        };
+        is_anchor(&normalized).then_some(Self(normalized))
     }
 
     /// Return the normalized id as a string slice.
@@ -153,8 +158,8 @@ impl Corpus {
     /// assert!(corpus.guideline("rule").is_some());
     /// ```
     #[must_use]
-    pub fn parse(text: &str) -> Self {
-        let lines: Vec<&str> = text.lines().collect();
+    pub fn parse(text: impl AsRef<str>) -> Self {
+        let lines: Vec<&str> = text.as_ref().lines().collect();
         let mut sections = Vec::new();
         let mut index = HashMap::new();
 
@@ -185,6 +190,9 @@ impl Corpus {
 
     /// Look up a guideline by id, ignoring case and the `M-` prefix.
     ///
+    /// Returns `None` when no guideline has that id or when the id is
+    /// malformed.
+    ///
     /// # Examples
     ///
     /// ```
@@ -194,8 +202,8 @@ impl Corpus {
     /// assert_eq!(guideline.id.as_str(), "M-APP-ERROR");
     /// ```
     #[must_use]
-    pub fn guideline(&self, id: &str) -> Option<&Guideline> {
-        let key = GuidelineId::new(id);
+    pub fn guideline(&self, id: impl AsRef<str>) -> Option<&Guideline> {
+        let key = GuidelineId::parse(id)?;
         let &(section_idx, guideline_idx) = self.index.get(&key)?;
         Some(&self.sections[section_idx].guidelines[guideline_idx])
     }

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use ms_rust_cli::corpus::{Corpus, GUIDELINES_TEXT, corpus};
+use ms_rust_cli::corpus::{Corpus, GUIDELINES_TEXT, GuidelineId, corpus};
 
 #[test]
 fn parsed_ids_match_every_raw_anchor_once() {
@@ -201,6 +201,30 @@ fn lookup_accepts_case_and_optional_prefix() {
     assert_eq!(by_upper, by_lower);
     assert_eq!(by_upper, by_bare);
     assert_eq!(by_upper.why, "simple application-level error handling.");
+}
+
+#[test]
+fn guideline_id_parse_validates_and_normalizes() {
+    assert_eq!(
+        GuidelineId::parse("app-error").expect("bare id").as_str(),
+        "M-APP-ERROR"
+    );
+    assert_eq!(
+        GuidelineId::parse("m-app-error")
+            .expect("lowercase id")
+            .as_str(),
+        "M-APP-ERROR"
+    );
+    assert!(GuidelineId::parse("").is_none());
+    assert!(GuidelineId::parse("M-").is_none());
+    assert!(GuidelineId::parse("foo bar").is_none());
+}
+
+#[test]
+fn guideline_lookup_rejects_malformed_ids() {
+    assert!(corpus().guideline("").is_none());
+    assert!(corpus().guideline("M-").is_none());
+    assert!(corpus().guideline("foo bar").is_none());
 }
 
 #[test]

@@ -116,7 +116,10 @@ pub fn search<'a>(corpus: &'a Corpus, query: &str, options: &SearchOptions) -> V
             let Some(entry) = entry else {
                 continue;
             };
-            let mut score: f64 = terms.iter().map(|term| entry.score(term)).sum();
+            let mut score: f64 = terms
+                .iter()
+                .map(|term| entry.score(term) * index.idf(term))
+                .sum();
             if exact_ids.contains(&guideline.id) {
                 score += EXACT_ID_BONUS;
             }
@@ -143,16 +146,47 @@ pub fn search<'a>(corpus: &'a Corpus, query: &str, options: &SearchOptions) -> V
 struct SearchIndex {
     /// Indexed guidelines in upstream order.
     entries: Vec<IndexedGuideline>,
+    /// Number of guidelines in the indexed corpus.
+    doc_count: usize,
+    /// Number of guidelines that contain each stemmed term in any field.
+    df: HashMap<String, usize>,
 }
 
 impl SearchIndex {
     /// Build an index from `corpus`.
     fn build(corpus: &Corpus) -> Self {
-        let entries = corpus
-            .guidelines()
-            .map(IndexedGuideline::from_guideline)
-            .collect();
-        Self { entries }
+        let mut entries = Vec::new();
+        let mut df: HashMap<String, usize> = HashMap::new();
+        let mut doc_count = 0;
+        for guideline in corpus.guidelines() {
+            let entry = IndexedGuideline::from_guideline(guideline);
+            {
+                let mut seen: HashSet<&str> = HashSet::new();
+                for field in [&entry.id, &entry.title, &entry.why, &entry.body] {
+                    seen.extend(field.keys().map(String::as_str));
+                }
+                for term in seen {
+                    *df.entry(term.to_owned()).or_insert(0) += 1;
+                }
+            }
+            entries.push(entry);
+            doc_count += 1;
+        }
+        Self {
+            entries,
+            doc_count,
+            df,
+        }
+    }
+
+    /// Return the BM25 inverse document frequency for one stemmed term.
+    fn idf(&self, term: &str) -> f64 {
+        let Some(&df) = self.df.get(term) else {
+            return 0.0;
+        };
+        let n = count_as_f64(self.doc_count);
+        let df = count_as_f64(df);
+        ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
     }
 }
 
@@ -180,7 +214,7 @@ impl IndexedGuideline {
         }
     }
 
-    /// Return the weighted score for one query term.
+    /// Return the weighted term-frequency score for one query term before IDF.
     fn score(&self, term: &str) -> f64 {
         field_score(&self.id, term, ID_WEIGHT)
             + field_score(&self.title, term, TITLE_WEIGHT)

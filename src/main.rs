@@ -1,8 +1,10 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use ms_rust_cli::cli::{Cli, Command};
+use ms_rust_cli::commands::agents;
+use ms_rust_cli::commands::info;
 use ms_rust_cli::commands::{list, search, show, topics};
 use ms_rust_cli::corpus::corpus;
 use ms_rust_cli::error::CliError;
@@ -12,12 +14,20 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return clap_exit(&error),
     };
+    if json && matches!(&command, Command::Info(args) if args.license) {
+        return clap_exit(&Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "the argument '--license' cannot be used with '--json'",
+        ));
+    }
 
     let result = match &command {
         Command::Topics(args) => topics::run(args, corpus()),
         Command::List(args) => list::run(args, corpus()),
         Command::Show(args) => show::run(args, corpus()),
         Command::Search(args) => search::run(args, corpus()),
+        Command::Agents(args) => agents::run(args),
+        Command::Info(args) => info::run(args),
     };
 
     match result.and_then(|output| output.render(json)) {
@@ -43,6 +53,8 @@ fn empty_output_note(command: &Command) -> String {
             targets => format!("no guidelines in topics {}", targets.join(", ")),
         },
         Command::Search(_) => "no guidelines match".to_owned(),
+        Command::Agents(_) => "no agent instructions found".to_owned(),
+        Command::Info(_) => "no tool information found".to_owned(),
     }
 }
 

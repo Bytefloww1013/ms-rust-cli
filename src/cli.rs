@@ -1,5 +1,7 @@
 //! Command-line definitions for `msrust`.
 
+use std::path::PathBuf;
+
 use clap::{Args, ColorChoice, Parser, Subcommand};
 
 /// Query Microsoft's Pragmatic Rust Guidelines from the command line.
@@ -37,6 +39,12 @@ pub enum Command {
     /// Rank guidelines by relevance to a query.
     #[command(after_help = "Example:\n  msrust search unsafe --limit 3")]
     Search(SearchArgs),
+    /// Print instructions for agents, or write them to a Markdown file.
+    #[command(after_help = "Example:\n  msrust agents --write AGENTS.md")]
+    Agents(AgentsArgs),
+    /// Print the tool version and embedded guidelines metadata.
+    #[command(after_help = "Example:\n  msrust info --json")]
+    Info(InfoArgs),
 }
 
 /// Arguments for the `topics` command.
@@ -74,4 +82,20 @@ pub struct SearchArgs {
     /// Print each hit's full Markdown body after its summary line.
     #[arg(long)]
     pub full: bool,
+}
+
+/// Arguments for the `agents` command.
+#[derive(Debug, Args)]
+pub struct AgentsArgs {
+    /// Write the block into this file, replacing an existing block or appending one.
+    #[arg(long, value_name = "FILE")]
+    pub write: Option<PathBuf>,
+}
+
+/// Arguments for the `info` command.
+#[derive(Debug, Args)]
+pub struct InfoArgs {
+    /// Print the license text for the embedded guidelines.
+    #[arg(long, conflicts_with = "json")]
+    pub license: bool,
 }

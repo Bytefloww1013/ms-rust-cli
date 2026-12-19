@@ -2,6 +2,7 @@
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
+use std::io;
 
 /// Error reported by an `msrust` command.
 #[derive(Debug)]
@@ -22,6 +23,10 @@ enum ErrorKind {
         query: String,
     },
     Serialize(serde_json::Error),
+    File {
+        message: String,
+        source: Option<io::Error>,
+    },
 }
 
 /// Which names a not-found error searched.
@@ -68,10 +73,38 @@ impl CliError {
         }
     }
 
+    /// Create a file error with a message that names the file and action.
+    pub(crate) fn file(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::File {
+                message: message.into(),
+                source: None,
+            },
+            backtrace: Backtrace::capture(),
+        }
+    }
+
+    /// Create a file error that also keeps the underlying I/O failure.
+    pub(crate) fn file_io(message: impl Into<String>, source: io::Error) -> Self {
+        Self {
+            kind: ErrorKind::File {
+                message: message.into(),
+                source: Some(source),
+            },
+            backtrace: Backtrace::capture(),
+        }
+    }
+
     /// Return `true` when a guideline id or topic slug matched nothing.
     #[must_use]
     pub fn is_not_found(&self) -> bool {
         matches!(&self.kind, ErrorKind::NotFound { .. })
+    }
+
+    /// Return `true` when the error is a file read, write, or marker failure.
+    #[must_use]
+    pub fn is_file(&self) -> bool {
+        matches!(&self.kind, ErrorKind::File { .. })
     }
 
     /// Return the suggested ids or topic slugs for a not-found query.
@@ -79,7 +112,7 @@ impl CliError {
     pub fn suggestions(&self) -> &[String] {
         match &self.kind {
             ErrorKind::NotFound { suggestions, .. } => suggestions,
-            ErrorKind::NoHits { .. } | ErrorKind::Serialize(_) => &[],
+            ErrorKind::NoHits { .. } | ErrorKind::Serialize(_) | ErrorKind::File { .. } => &[],
         }
     }
 
@@ -87,7 +120,10 @@ impl CliError {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match &self.kind {
-            ErrorKind::NotFound { .. } | ErrorKind::NoHits { .. } | ErrorKind::Serialize(_) => 1,
+            ErrorKind::NotFound { .. }
+            | ErrorKind::NoHits { .. }
+            | ErrorKind::Serialize(_)
+            | ErrorKind::File { .. } => 1,
         }
     }
 }
@@ -123,6 +159,9 @@ impl fmt::Display for CliError {
             ErrorKind::Serialize(error) => {
                 write!(f, "cannot render JSON output: {error}")?;
             }
+            ErrorKind::File { message, .. } => {
+                f.write_str(message)?;
+            }
         }
         if self.backtrace.status() == BacktraceStatus::Captured {
             write!(f, "\n{}", self.backtrace)?;
@@ -131,7 +170,20 @@ impl fmt::Display for CliError {
     }
 }
 
-impl std::error::Error for CliError {}
+impl std::error::Error for CliError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            ErrorKind::Serialize(error) => Some(error),
+            ErrorKind::File {
+                source: Some(error),
+                ..
+            } => Some(error),
+            ErrorKind::NotFound { .. }
+            | ErrorKind::NoHits { .. }
+            | ErrorKind::File { source: None, .. } => None,
+        }
+    }
+}
 
 impl From<serde_json::Error> for CliError {
     fn from(error: serde_json::Error) -> Self {

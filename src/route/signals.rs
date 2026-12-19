@@ -116,7 +116,11 @@ pub(crate) fn has_unsafe(text: &str) -> bool {
 
 /// Return `true` when source crosses an FFI boundary.
 pub(crate) fn has_ffi(text: &str) -> bool {
-    text.contains("extern \"C\"") || text.contains("no_mangle") || text.contains("repr(C)")
+    text.contains("extern \"C\"")
+        || text.contains("extern \"C-unwind\"")
+        || text.contains("no_mangle")
+        || text.contains("repr(C)")
+        || text.contains("repr(C,")
 }
 
 /// Return `true` when source defines a `macro_rules!` macro.
@@ -181,11 +185,16 @@ mod tests {
     #[test]
     fn detects_ffi_markers() {
         assert!(has_ffi("extern \"C\" fn call() {}"));
+        assert!(has_ffi("extern \"C-unwind\" fn call() {}"));
         assert!(has_ffi("#[no_mangle]\npub fn call() {}"));
         assert!(has_ffi(
             "#[unsafe(no_mangle)]\npub extern \"C\" fn call() {}"
         ));
         assert!(has_ffi("#[repr(C)]\npub struct Pair { a: u8, b: u8 }"));
+        assert!(has_ffi(
+            "#[repr(C, packed)]\npub struct Packed { a: u8, b: u32 }"
+        ));
+        assert!(has_ffi("#[repr(C, u8)]\npub enum Tag { A, B }"));
         assert!(!has_ffi("#[repr(Rust)]\nstruct Hidden;"));
     }
 

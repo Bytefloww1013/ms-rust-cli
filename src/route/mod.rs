@@ -42,6 +42,14 @@ const TASK_MIN_SCORE: f64 = 6.0;
 ///
 /// Kept separate from `search::STOP_WORDS` so explicit `msrust search` queries
 /// keep their existing ranking and acceptance tests.
+///
+/// Listing `new`, `function` and `task` keeps `"add a new subcommand"`,
+/// `"refactor this function"`, `"finish the task"` and `"run the task"` quiet,
+/// at the known cost of `M-LATEST-EDITION` for `"create a new crate"`,
+/// `M-REGULAR-FN` for `"should this be a method or a function"` and
+/// `M-YIELD-POINTS` for `"spawn a task on tokio"`, while `tasks` stays unlisted
+/// so `"spawn tasks on tokio"` and other async work still reach
+/// `M-YIELD-POINTS`.
 const TASK_STOP_WORDS: &[&str] = &[
     "about",
     "add",

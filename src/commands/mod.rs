@@ -4,8 +4,6 @@ pub mod list;
 pub mod show;
 pub mod topics;
 
-use std::cmp::Reverse;
-
 use crate::corpus::{Corpus, Section};
 use crate::error::CliError;
 
@@ -31,12 +29,22 @@ pub(crate) fn topic_not_found(corpus: &Corpus, query: &str) -> CliError {
     CliError::topic_not_found(query, topic_suggestions(corpus, query))
 }
 
+/// Quality tier for a suggestion candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchKind {
+    /// The candidate starts with the query.
+    Prefix,
+    /// The candidate contains the query as a substring.
+    Substring,
+    /// The candidate is only near the query by edit distance.
+    Distance,
+}
+
 /// Ranked candidate name for suggestion lookup.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Candidate {
-    score: usize,
+    match_kind: MatchKind,
     distance: usize,
-    prefix: Reverse<usize>,
     name: String,
 }
 
@@ -57,16 +65,16 @@ pub(crate) fn topic_suggestions(corpus: &Corpus, query: &str) -> Vec<String> {
 }
 
 fn rank_names(names: impl Iterator<Item = String>, query: &str) -> Vec<String> {
-    let wanted = query.to_lowercase();
+    let wanted = query.trim().to_lowercase();
+    let wanted_forms = name_forms(&wanted);
     let mut candidates: Vec<Candidate> = names
         .map(|name| {
             let lower = name.to_lowercase();
-            let prefix = common_prefix_len(&wanted, &lower);
-            let distance = edit_distance(&wanted, &lower);
+            let forms = name_forms(&lower);
+            let (match_kind, distance) = best_match(&wanted_forms, &forms);
             Candidate {
-                score: distance.saturating_sub(prefix),
+                match_kind,
                 distance,
-                prefix: Reverse(prefix),
                 name,
             }
         })
@@ -76,12 +84,36 @@ fn rank_names(names: impl Iterator<Item = String>, query: &str) -> Vec<String> {
     candidates.into_iter().map(|item| item.name).collect()
 }
 
-/// Count the leading characters shared by two strings.
-fn common_prefix_len(left: &str, right: &str) -> usize {
-    left.chars()
-        .zip(right.chars())
-        .take_while(|(a, b)| a == b)
-        .count()
+/// Return the name plus its form without a trailing `-guidelines` suffix.
+fn name_forms(name: &str) -> Vec<&str> {
+    let mut forms = vec![name];
+    if let Some(stripped) = name.strip_suffix("-guidelines")
+        && !stripped.is_empty()
+    {
+        forms.push(stripped);
+    }
+    forms
+}
+
+/// Find the best match kind and edit distance across query and name forms.
+fn best_match(wanted_forms: &[&str], candidate_forms: &[&str]) -> (MatchKind, usize) {
+    let mut best = (MatchKind::Distance, usize::MAX);
+    for wanted in wanted_forms {
+        for candidate in candidate_forms {
+            let distance = edit_distance(wanted, candidate);
+            let kind = if !wanted.is_empty() && candidate.starts_with(wanted) {
+                MatchKind::Prefix
+            } else if !wanted.is_empty() && candidate.contains(wanted) {
+                MatchKind::Substring
+            } else {
+                MatchKind::Distance
+            };
+            if (kind, distance) < best {
+                best = (kind, distance);
+            }
+        }
+    }
+    best
 }
 
 /// Compute the Levenshtein distance between two strings.
@@ -101,4 +133,53 @@ fn edit_distance(left: &str, right: &str) -> usize {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[right.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::suggestions;
+    use crate::corpus::corpus;
+
+    #[test]
+    fn suggestions_rank_prefix_matches_before_fuzzy_ids() {
+        let ranked = suggestions(corpus(), "libraries");
+        assert_eq!(
+            ranked,
+            [
+                "libraries-ux-guidelines",
+                "libraries-building-guidelines",
+                "libraries-resilience-guidelines",
+                "libraries-interoperability-guidelines",
+                "library-guidelines",
+            ]
+        );
+    }
+
+    #[test]
+    fn suggestions_compare_topic_slugs_without_guidelines_suffix() {
+        let ranked = suggestions(corpus(), "safety-guidelines");
+        assert_eq!(ranked.first().map(String::as_str), Some("safety"));
+        assert_eq!(suggestions(corpus(), "  safety-guidelines  "), ranked);
+    }
+
+    #[test]
+    fn suggestions_keep_known_typo_rankings() {
+        assert_eq!(
+            suggestions(corpus(), "M-APP-EROR")
+                .first()
+                .map(String::as_str),
+            Some("M-APP-ERROR")
+        );
+        assert_eq!(
+            suggestions(corpus(), "universal-guides")
+                .first()
+                .map(String::as_str),
+            Some("universal-guidelines")
+        );
+        assert!(
+            suggestions(corpus(), "M-NOPE")
+                .iter()
+                .any(|name| name == "M-OOBE")
+        );
+    }
 }

@@ -29,6 +29,19 @@ fn assert_json_keys(value: &Value, expected: &[&str]) {
     assert_eq!(keys.as_slice(), expected);
 }
 
+fn show_suggestions(query: &str) -> Vec<String> {
+    let output = run(&["show", query]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    stderr(&output)
+        .lines()
+        .find_map(|line| line.strip_prefix("closest ids or topics: "))
+        .expect("stderr lists closest ids or topics")
+        .split(", ")
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn topics_lists_every_section_with_zero_counts() {
     let output = run(&["topics"]);
@@ -184,6 +197,28 @@ fn show_unknown_id_exits_one_and_suggests_existing_id() {
     assert!(error.contains("M-NOPE"));
     assert!(error.contains("closest ids or topics:"));
     assert!(error.contains("M-OOBE"), "stderr: {error}");
+}
+
+#[test]
+fn show_suggestions_rank_prefix_and_topic_suffix_matches() {
+    assert_eq!(
+        show_suggestions("libraries"),
+        [
+            "libraries-ux-guidelines",
+            "libraries-building-guidelines",
+            "libraries-resilience-guidelines",
+            "libraries-interoperability-guidelines",
+            "library-guidelines",
+        ]
+    );
+    let safety = show_suggestions("safety-guidelines");
+    assert_eq!(safety.first().map(String::as_str), Some("safety"));
+}
+
+#[test]
+fn show_typo_suggests_exact_id_first() {
+    let suggested = show_suggestions("M-APP-EROR");
+    assert_eq!(suggested.first().map(String::as_str), Some("M-APP-ERROR"));
 }
 
 #[test]

@@ -553,6 +553,50 @@ fn manifest_tables_and_mixed_crate_follow_library_precedence() {
 }
 
 #[test]
+fn manifest_workspace_header_inside_a_string_adds_no_project_topic() {
+    let dir = TestDir::new("manifest-workspace-in-string");
+    let manifest = dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"in-string\"\ndescription = \"\"\"\n[workspace]\n\"\"\"\n",
+    );
+    let doc = json_doc(&run(&["route", "--file", path_arg(&manifest), "--json"]));
+    assert_baseline(&doc);
+    assert_empty(topics(&doc));
+    assert_empty(selected(&doc));
+}
+
+#[test]
+fn manifest_workspace_in_dotted_keys_or_inline_table_adds_project_topic() {
+    let dir = TestDir::new("manifest-workspace-keys");
+    for (name, text) in [
+        ("dotted", "workspace.members = [\"a\"]\n"),
+        ("inline", "workspace = { members = [\"a\"] }\n"),
+    ] {
+        let manifest = dir.write(&format!("{name}/Cargo.toml"), text);
+        let doc = json_doc(&run(&["route", "--file", path_arg(&manifest), "--json"]));
+        assert_baseline(&doc);
+        assert_eq!(slugs(topics(&doc)), ["project-guidelines"], "{name}");
+    }
+}
+
+#[test]
+fn manifest_that_is_not_valid_toml_adds_no_signals() {
+    let dir = TestDir::new("manifest-not-toml");
+    let manifest = dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"broken-sys\"\n\n[workspace]\n\n[dependencies\n",
+    );
+    dir.write("src/lib.rs", "pub fn ok() {}\n");
+    let output = run(&["route", "--file", path_arg(&manifest), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert_empty(topics(&doc));
+    assert_empty(selected(&doc));
+}
+
+#[test]
 fn proc_macro_fixture_routes_to_macros_topic_and_expands() {
     let repo = fixture("proc-macro-crate");
     let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));

@@ -2,9 +2,11 @@
 
 use std::ops::Range;
 
+use toml::{Table, Value};
+
 use super::rules::Signal;
 
-/// Facts parsed from one `Cargo.toml` file with line scans.
+/// Facts read from one parsed `Cargo.toml` file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Manifest {
     /// The manifest has a `[package]` table.
@@ -230,49 +232,46 @@ fn follows_extern_keyword(code: &str) -> bool {
 }
 
 /// Parse `Cargo.toml` text into target tables and manifest signals.
+///
+/// The `toml` crate parses the text, so dotted keys and inline tables count
+/// like table headers, and text inside a string never counts. Text that is
+/// not valid TOML gives no target tables and no signals. Cargo refuses to
+/// build such a manifest, so its text says nothing reliable about the
+/// package. `route --repo` already warns when the root manifest does not
+/// parse.
 pub(crate) fn parse_manifest(text: &str) -> Manifest {
-    let mut manifest = Manifest::default();
-    let mut section = "";
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(inner) = line
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-        {
-            let name = inner.trim_matches(|ch| ch == '[' || ch == ']').trim();
-            match name {
-                "package" => manifest.has_package = true,
-                "lib" => manifest.has_lib_table = true,
-                "bin" => manifest.has_bin_table = true,
-                "workspace" => push_unique(&mut manifest.signals, Signal::Workspace),
-                "features" => push_unique(&mut manifest.signals, Signal::Features),
-                _ => {}
-            }
-            section = name;
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim().trim_matches('"').trim_matches('\'');
-        if section == "lib" && key == "proc-macro" && value == "true" {
-            push_unique(&mut manifest.signals, Signal::ProcMacro);
-        }
-        if section == "package" && key == "name" && value.ends_with("-sys") {
-            push_unique(&mut manifest.signals, Signal::SysCrate);
-        }
+    let Ok(manifest) = toml::from_str::<Table>(text) else {
+        return Manifest::default();
+    };
+    let package = manifest.get("package").and_then(Value::as_table);
+    let lib = manifest.get("lib").and_then(Value::as_table);
+    let mut signals = Vec::new();
+    let package_name = package
+        .and_then(|package| package.get("name"))
+        .and_then(Value::as_str);
+    if package_name.is_some_and(|name| name.ends_with("-sys")) {
+        signals.push(Signal::SysCrate);
     }
-    manifest
-}
-
-/// Append `signal` when it is not already recorded.
-fn push_unique(signals: &mut Vec<Signal>, signal: Signal) {
-    if !signals.contains(&signal) {
-        signals.push(signal);
+    // `proc_macro` is the older spelling, which Cargo reads before the 2024
+    // edition.
+    let proc_macro = lib
+        .and_then(|lib| lib.get("proc-macro").or_else(|| lib.get("proc_macro")))
+        .and_then(Value::as_bool);
+    if proc_macro == Some(true) {
+        signals.push(Signal::ProcMacro);
+    }
+    if manifest.get("features").is_some_and(Value::is_table) {
+        signals.push(Signal::Features);
+    }
+    if manifest.get("workspace").is_some_and(Value::is_table) {
+        signals.push(Signal::Workspace);
+    }
+    let bins = manifest.get("bin").and_then(Value::as_array);
+    Manifest {
+        has_package: package.is_some(),
+        has_lib_table: lib.is_some(),
+        has_bin_table: bins.is_some_and(|bins| bins.iter().any(Value::is_table)),
+        signals,
     }
 }
 
@@ -795,5 +794,102 @@ proc-macro = true
         );
         assert!(!manifest.has_lib_table);
         assert!(!manifest.signals.contains(&Signal::ProcMacro));
+    }
+
+    #[test]
+    fn ignores_a_workspace_header_inside_a_multi_line_string() {
+        let manifest = parse_manifest(
+            "\
+[package]
+name = \"in-string\"
+description = \"\"\"
+[workspace]
+[features]
+\"\"\"
+",
+        );
+        assert_eq!(
+            manifest,
+            Manifest {
+                has_package: true,
+                has_lib_table: false,
+                has_bin_table: false,
+                signals: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn reads_dotted_keys_like_headers() {
+        let manifest = parse_manifest(
+            "\
+package.name = \"foo-sys\"
+lib.proc-macro = true
+features.default = []
+workspace.members = [\"a\"]
+",
+        );
+        assert_eq!(
+            manifest,
+            Manifest {
+                has_package: true,
+                has_lib_table: true,
+                has_bin_table: false,
+                signals: vec![
+                    Signal::SysCrate,
+                    Signal::ProcMacro,
+                    Signal::Features,
+                    Signal::Workspace,
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn reads_inline_tables_like_headers() {
+        let manifest = parse_manifest(
+            "\
+package = { name = \"foo-sys\" }
+lib = { proc-macro = true }
+bin = [{ name = \"tool\", path = \"src/tool.rs\" }]
+features = { default = [] }
+workspace = { members = [\"a\"] }
+",
+        );
+        assert_eq!(
+            manifest,
+            Manifest {
+                has_package: true,
+                has_lib_table: true,
+                has_bin_table: true,
+                signals: vec![
+                    Signal::SysCrate,
+                    Signal::ProcMacro,
+                    Signal::Features,
+                    Signal::Workspace,
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn reads_the_older_proc_macro_spelling() {
+        let manifest = parse_manifest("[lib]\nproc_macro = true\n");
+        assert_eq!(manifest.signals, [Signal::ProcMacro]);
+        assert!(
+            !parse_manifest("[lib]\nproc_macro = false\n")
+                .signals
+                .contains(&Signal::ProcMacro)
+        );
+    }
+
+    #[test]
+    fn invalid_toml_gives_no_manifest_facts() {
+        for text in [
+            "[package]\nname = \"broken-sys\"\n\n[features]\n\n[dependencies\n",
+            "[package]\nname = \"twice-sys\"\n\n[package]\nversion = \"0.1.0\"\n",
+        ] {
+            assert_eq!(parse_manifest(text), Manifest::default(), "{text}");
+        }
     }
 }

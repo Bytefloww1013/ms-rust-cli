@@ -933,6 +933,17 @@ fn repo_walk_ignores_root_manifest_entries_that_leave_the_repository() {
 }
 
 #[test]
+fn repo_walk_counts_a_workspace_metadata_table_as_a_workspace() {
+    let repo = fixture("metadata-paths");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    let topic_slugs = slugs(topics(&doc));
+    assert!(
+        topic_slugs.contains(&"project-guidelines"),
+        "missing project-guidelines in {topic_slugs:?}"
+    );
+}
+
+#[test]
 fn repo_walk_ignores_path_keys_outside_dependency_tables() {
     let repo = fixture("metadata-paths");
     let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));

@@ -892,4 +892,16 @@ workspace = { members = [\"a\"] }
             assert_eq!(parse_manifest(text), Manifest::default(), "{text}");
         }
     }
+
+    #[test]
+    fn counts_a_workspace_sub_table_without_a_header_as_a_workspace() {
+        for text in [
+            "[workspace.metadata]\nx = 1\n",
+            "[workspace.dependencies]\nfoo = \"1\"\n",
+            "[workspace.package]\nversion = \"0.1.0\"\n",
+            "[workspace.lints.clippy]\nall = \"warn\"\n",
+        ] {
+            assert_eq!(parse_manifest(text).signals, [Signal::Workspace], "{text}");
+        }
+    }
 }

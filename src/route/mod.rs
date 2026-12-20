@@ -67,12 +67,12 @@ const TASK_MIN_SCORE: f64 = 6.0;
 /// Listing `new`, `function` and `task` keeps `"add a new subcommand"`,
 /// `"refactor this function"`, `"finish the task"` and `"run the task"` quiet.
 /// Some guidelines have one of these words as their key word. Entries in
-/// [`TASK_PHRASES`] bring them back for one wording each: `M-LATEST-EDITION`
-/// for `"create a new crate"`, `M-YIELD-POINTS` for `"spawn a task on tokio"`
-/// and `M-REGULAR-FN` for `"should this be a method or a function"`. Other
-/// wordings, such as `"should this be a function or a method"`, still lose
-/// them. `tasks` stays unlisted, so `"spawn tasks on tokio"` and other async
-/// work still reach `M-YIELD-POINTS`.
+/// [`TASK_PHRASES`] bring them back for the wording of each entry:
+/// `M-LATEST-EDITION` for `"create a new crate"`, `M-YIELD-POINTS` for
+/// `"spawn a task on tokio"` and `M-REGULAR-FN` for `"should this be a method
+/// or a function"`. Other wordings, such as `"should this be a function or a
+/// method"`, still lose them. `tasks` stays unlisted, so `"spawn tasks on
+/// tokio"` and other async work still reach `M-YIELD-POINTS`.
 const TASK_STOP_WORDS: &[&str] = &[
     "about",
     "add",
@@ -272,12 +272,14 @@ struct TaskPhrase {
 ///   phrase alone score `M-MACRO-VERSION-PIN` and `M-CRATES-IN-WORKSPACE`
 ///   above it. `supported` is a stop word, so the first phrase matches only on
 ///   the raw task.
-/// - `new crate`: `new` is a stop word, so `crate` alone matches the crate
-///   layout guidelines and not `M-LATEST-EDITION` ("New crates target latest
-///   edition"). The term `edition` comes from its title. A task about a new
-///   dependency, such as `"pull in a new crate for logging"`, also selects
-///   the guideline, and its high score can push a fitting hit such as
-///   `M-LOG-NOT-PRINT` below the floor.
+/// - `create a new crate`: `create` and `new` are stop words, so `crate`
+///   alone matches the crate layout guidelines and not `M-LATEST-EDITION`
+///   ("New crates target latest edition"). The term `edition` comes from its
+///   title. The phrase holds the verb because `new crate` alone would also
+///   match a dependency task such as `"pull in a new crate for logging"`,
+///   where the high score of `edition` would drop `M-LOG-NOT-PRINT` below the
+///   floor. Tasks without the verb, such as `"start a new crate"` and `"add a
+///   new crate to the workspace"`, route as if the entry did not exist.
 /// - `spawn a task`: `task` is a stop word, and `M-YIELD-POINTS` ("Long-running
 ///   tasks should have yield points") shares no other word with `"spawn a task
 ///   on tokio"`. The term `task` puts the stop word back for this phrase only.
@@ -307,7 +309,7 @@ const TASK_PHRASES: &[TaskPhrase] = &[
         terms: &["msrv"],
     },
     TaskPhrase {
-        phrase: "new crate",
+        phrase: "create a new crate",
         terms: &["edition"],
     },
     TaskPhrase {

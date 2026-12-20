@@ -1625,6 +1625,21 @@ fn task_new_crate_phrase_selects_latest_edition() {
 }
 
 #[test]
+fn task_new_crate_without_create_does_not_select_latest_edition() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "try a new crate for JSON parsing",
+        "--json",
+    ]));
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        !selected_ids.contains(&"M-LATEST-EDITION"),
+        "selected: {selected_ids:?}"
+    );
+}
+
+#[test]
 fn task_spawn_a_task_phrase_selects_yield_points() {
     assert_task_selects("spawn a task on tokio", "M-YIELD-POINTS");
 }

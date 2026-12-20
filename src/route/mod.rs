@@ -279,10 +279,14 @@ struct TaskPhrase {
 ///   match a dependency task such as `"pull in a new crate for logging"`,
 ///   where the high score of `edition` would drop `M-LOG-NOT-PRINT` below the
 ///   floor. Tasks without the verb, such as `"start a new crate"` and `"add a
-///   new crate to the workspace"`, route as if the entry did not exist.
+///   new crate to the workspace"`, route as if the entry did not exist. A
+///   compound such as `crate-level` or `crate_type` still matches, so
+///   `"create a new crate-level doc comment"` selects only this guideline.
 /// - `spawn a task`: `task` is a stop word, and `M-YIELD-POINTS` ("Long-running
 ///   tasks should have yield points") shares no other word with `"spawn a task
 ///   on tokio"`. The term `task` puts the stop word back for this phrase only.
+///   It scores high, so `M-ASYNC-STACK-SIZE` and `M-TYPES-SEND` can drop below
+///   the floor for tasks such as `"spawn a task on the runtime"`.
 /// - `method or a function`: `function` is a stop word. The term `regular`
 ///   comes from the title of `M-REGULAR-FN` ("Prefer regular over associated
 ///   functions"). The term `function` would also select `M-ASYNC-FN` and

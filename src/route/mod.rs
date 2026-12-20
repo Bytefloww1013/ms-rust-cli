@@ -584,8 +584,8 @@ fn filter_task_text(corpus: &Corpus, task: &str) -> String {
 /// [`stays_in_clause`] rejects, such as `,`, `.` and `(`, so `thread, safe`
 /// does not match `thread safe`. Inside a clause, words split at every
 /// non-alphanumeric character, so `Thread-Safe` matches the phrase
-/// `thread safe` but `thread safety` does not. Returns `query` unchanged when
-/// no phrase matches.
+/// `thread safe`, and the text `thread safety` does not. Returns `query`
+/// unchanged when no phrase matches.
 fn add_phrase_terms(task: &str, mut query: String) -> String {
     let lowered = task.to_lowercase();
     let clauses: Vec<Vec<&str>> = lowered

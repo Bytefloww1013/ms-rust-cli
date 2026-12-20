@@ -1,5 +1,7 @@
 //! Pure signal detectors over Rust source and `Cargo.toml` text.
 
+use std::ops::Range;
+
 use super::rules::Signal;
 
 /// Facts parsed from one `Cargo.toml` file with line scans.
@@ -15,8 +17,13 @@ pub(crate) struct Manifest {
     pub(crate) signals: Vec<Signal>,
 }
 
-/// Return every source signal present in Rust source text.
+/// Return every source signal present in the code of Rust source text.
+///
+/// Every check reads the output of [`blank_comments_and_literals`], so words
+/// in comments and literals never count as code.
 pub(crate) fn source_signals(text: &str) -> Vec<Signal> {
+    let code = blank_comments_and_literals(text);
+    let text = code.as_str();
     let mut signals = Vec::new();
     if has_unsafe(text) {
         signals.push(Signal::UnsafeCode);
@@ -40,6 +47,185 @@ pub(crate) fn source_signals(text: &str) -> Vec<Signal> {
         signals.push(Signal::TestAttribute);
     }
     signals
+}
+
+/// Return Rust source with comments and the contents of literals blanked out.
+///
+/// Each blanked byte becomes a space and each newline stays, so tokens never
+/// merge. Quotes and literal prefixes stay. A string right after the `extern`
+/// keyword stays whole, so the ABI name in `extern "C"` still reads as code.
+fn blank_comments_and_literals(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut code = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let rest = &bytes[index..];
+        index = if rest.starts_with(b"//") {
+            let end = line_end(bytes, index);
+            push_blank(&mut code, &bytes[index..end]);
+            end
+        } else if rest.starts_with(b"/*") {
+            let end = block_comment_end(bytes, index);
+            push_blank(&mut code, &bytes[index..end]);
+            end
+        } else if rest[0] == b'"' {
+            let (content_end, end) = quoted_literal_end(bytes, index);
+            if follows_extern_keyword(&code) {
+                code.push_str(&text[index..end]);
+            } else {
+                push_literal(&mut code, text, index, index + 1..content_end, end);
+            }
+            end
+        } else if rest[0] == b'\'' {
+            if let Some(close) = char_literal_close(text, index) {
+                push_literal(&mut code, text, index, index + 1..close, close + 1);
+                close + 1
+            } else {
+                code.push('\'');
+                index + 1
+            }
+        } else if is_ident_byte(rest[0]) {
+            let word_end = index + rest.iter().take_while(|&&byte| is_ident_byte(byte)).count();
+            code.push_str(&text[index..word_end]);
+            if let Some((content, end)) = raw_string_bounds(text, index, word_end) {
+                push_literal(&mut code, text, word_end, content, end);
+                end
+            } else {
+                word_end
+            }
+        } else {
+            let end = rest[1..]
+                .iter()
+                .position(|&byte| matches!(byte, b'/' | b'"' | b'\'') || is_ident_byte(byte))
+                .map_or(bytes.len(), |offset| index + 1 + offset);
+            code.push_str(&text[index..end]);
+            end
+        };
+    }
+    code
+}
+
+/// Push the literal from `start` to `end` with its `content` blanked and its delimiters kept.
+fn push_literal(code: &mut String, text: &str, start: usize, content: Range<usize>, end: usize) {
+    code.push_str(&text[start..content.start]);
+    push_blank(code, &text.as_bytes()[content.clone()]);
+    code.push_str(&text[content.end..end]);
+}
+
+/// Push one space for each byte of `bytes`, keeping newlines.
+fn push_blank(code: &mut String, bytes: &[u8]) {
+    code.extend(
+        bytes
+            .iter()
+            .map(|&byte| if byte == b'\n' { '\n' } else { ' ' }),
+    );
+}
+
+/// Return the index of the newline that ends the line holding `start`, or the text length.
+fn line_end(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(bytes.len(), |offset| start + offset)
+}
+
+/// Return the index just past the block comment opened at `start`, counting nested comments.
+///
+/// An unterminated comment runs to the end of the text.
+fn block_comment_end(bytes: &[u8], start: usize) -> usize {
+    let mut depth = 0_usize;
+    let mut index = start;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"/*") {
+            depth += 1;
+            index += 2;
+        } else if bytes[index..].starts_with(b"*/") {
+            depth -= 1;
+            index += 2;
+            if depth == 0 {
+                return index;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// Return where the contents and the whole of the string opened at `open` end.
+///
+/// A backslash escapes the next byte. An unterminated string runs to the end of the text.
+fn quoted_literal_end(bytes: &[u8], open: usize) -> (usize, usize) {
+    let mut index = open + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'"' => return (index, index + 1),
+            _ => index += 1,
+        }
+    }
+    (bytes.len(), bytes.len())
+}
+
+/// Return the closing quote of the char literal opened at `open`, or `None` for a lifetime or label.
+///
+/// As in the Rust lexer, a quote starts a char literal when an escape follows
+/// it or when the character after next is a quote: `'a'` is a char and `'a` is
+/// a lifetime. A char literal never spans lines.
+fn char_literal_close(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let close = if bytes.get(open + 1) == Some(&b'\\') {
+        let escaped_end = open + 3;
+        escaped_end
+            + bytes
+                .get(escaped_end..)?
+                .iter()
+                .position(|&byte| byte == b'\'' || byte == b'\n')?
+    } else {
+        open + 1 + text[open + 1..].chars().next()?.len_utf8()
+    };
+    (bytes.get(close) == Some(&b'\'')).then_some(close)
+}
+
+/// Return the contents and end of a raw string whose prefix is `text[start..word_end]`.
+///
+/// The prefix is `r`, `br` or `cr`, then any number of `#` and a quote. The
+/// string ends at the first quote followed by as many `#`. Anything else, such
+/// as the raw identifier `r#type`, returns `None`.
+fn raw_string_bounds(text: &str, start: usize, word_end: usize) -> Option<(Range<usize>, usize)> {
+    if !matches!(&text[start..word_end], "r" | "br" | "cr") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let hashes = bytes[word_end..]
+        .iter()
+        .take_while(|&&byte| byte == b'#')
+        .count();
+    let quote = word_end + hashes;
+    if bytes.get(quote) != Some(&b'"') {
+        return None;
+    }
+    let content_start = quote + 1;
+    let closing = format!("\"{}", "#".repeat(hashes));
+    Some(match text[content_start..].find(&closing) {
+        Some(offset) => {
+            let content_end = content_start + offset;
+            (content_start..content_end, content_end + closing.len())
+        }
+        None => (content_start..text.len(), text.len()),
+    })
+}
+
+/// Return `true` when the code pushed so far ends with the `extern` keyword.
+fn follows_extern_keyword(code: &str) -> bool {
+    code.trim_end()
+        .strip_suffix("extern")
+        .is_some_and(|before| {
+            before
+                .as_bytes()
+                .last()
+                .is_none_or(|&byte| !is_ident_byte(byte))
+        })
 }
 
 /// Parse `Cargo.toml` text into target tables and manifest signals.
@@ -371,6 +557,166 @@ mod tests {
                 Signal::Statics,
                 Signal::TestAttribute,
             ]
+        );
+    }
+
+    /// No signal at all.
+    const NONE: [Signal; 0] = [];
+
+    /// Every signal word, written as it reads in code.
+    const SIGNAL_WORDS: &str = "unsafe { } extern \"C\" extern \"C-unwind\" #[no_mangle] \
+        #[repr(C)] macro_rules! async fn x.await panic!() x.unwrap() static mut thread_local! \
+        #[cfg(test)] #[test]";
+
+    /// Assert that `hidden` yields no signal and that code after it still does.
+    fn assert_hides_signals(hidden: &str) {
+        assert_eq!(source_signals(hidden), NONE, "hidden: {hidden:?}");
+        assert_eq!(
+            source_signals(&format!("{hidden}\nunsafe {{ panic!() }}")),
+            [Signal::UnsafeCode, Signal::Panic],
+            "code after: {hidden:?}"
+        );
+    }
+
+    #[test]
+    fn ignores_signal_words_in_comments() {
+        for hidden in [
+            format!("// {SIGNAL_WORDS}"),
+            format!("/// {SIGNAL_WORDS}"),
+            format!("//! {SIGNAL_WORDS}"),
+            format!("/* {SIGNAL_WORDS} */"),
+            format!("/** {SIGNAL_WORDS} */"),
+            format!("/*! {SIGNAL_WORDS} */"),
+            format!("/*\n{SIGNAL_WORDS}\n*/"),
+            format!("/* outer /* inner */ {SIGNAL_WORDS} /* again */ */"),
+            format!("/* // {SIGNAL_WORDS} */"),
+        ] {
+            assert_hides_signals(&hidden);
+        }
+        assert_eq!(
+            source_signals(&format!("/* unterminated {SIGNAL_WORDS}")),
+            NONE
+        );
+        assert_eq!(
+            source_signals("unsafe /* gap */ { x / y }"),
+            [Signal::UnsafeCode]
+        );
+    }
+
+    #[test]
+    fn ignores_signal_words_in_string_literals() {
+        let escaped = SIGNAL_WORDS.replace('"', "\\\"");
+        let unquoted = SIGNAL_WORDS.replace('"', "");
+        for hidden in [
+            format!("let s = \"{escaped}\";"),
+            format!("let s = \"first line\n{escaped}\n\";"),
+            format!("let s = \"\\\\\"; let t = \"{escaped}\";"),
+            format!("let s = b\"{escaped}\";"),
+            format!("let s = c\"{escaped}\";"),
+            format!("#[doc = \"{escaped}\"]"),
+            format!("let s = r\"{unquoted} \\\";"),
+            format!("let s = r#\"{SIGNAL_WORDS}\"#;"),
+            format!("let s = r##\"a \"# b {SIGNAL_WORDS}\"##;"),
+            format!("let s = br#\"{SIGNAL_WORDS}\"#;"),
+            format!("let s = cr#\"{SIGNAL_WORDS}\"#;"),
+            format!("let s = \"naïve café\"; // {SIGNAL_WORDS}"),
+        ] {
+            assert_hides_signals(&hidden);
+        }
+        assert_eq!(
+            source_signals(&format!("let s = r#\"unterminated {SIGNAL_WORDS}")),
+            NONE
+        );
+        assert_eq!(
+            source_signals(&format!("let s = \"unterminated {escaped}")),
+            NONE
+        );
+    }
+
+    #[test]
+    fn char_literals_do_not_open_strings() {
+        let escaped = SIGNAL_WORDS.replace('"', "\\\"");
+        for chars in [
+            "'\"'",
+            "b'\"'",
+            "'\\''",
+            "b'\\''",
+            "'\\\\'",
+            "'\\u{22}'",
+            "'é'",
+        ] {
+            assert_hides_signals(&format!("let q = {chars}; let s = \"{escaped}\";"));
+        }
+    }
+
+    #[test]
+    fn lifetimes_and_labels_do_not_open_char_literals() {
+        // Each signal sits between two quotes, where a scanner that pairs any
+        // two quotes into a char literal would blank it.
+        assert_eq!(
+            source_signals(
+                "fn first<'a>(items: &'a [u8]) -> &'a u8 { unsafe { items.get_unchecked(0) } } \
+                 fn other<'b>() {}"
+            ),
+            [Signal::UnsafeCode]
+        );
+        assert_eq!(
+            source_signals(
+                "fn name() -> &'static str { panic!(); 'outer: loop { break 'outer; } }"
+            ),
+            [Signal::Panic]
+        );
+        assert_eq!(
+            source_signals("impl Show for Pair<'_> { fn show() { panic!() } } fn pick<'a,'b>() {}"),
+            [Signal::Panic]
+        );
+        assert_eq!(
+            source_signals(
+                "fn raw<'r#a>(value: &'r#a u8) -> &'r#a u8 { panic!() } fn other<'b>() {}"
+            ),
+            [Signal::Panic]
+        );
+        assert_eq!(
+            source_signals(
+                "fn first<'a>(items: &'a [u8]) -> &'a u8 { &items[0] } // don't use extern \"C\""
+            ),
+            NONE
+        );
+    }
+
+    #[test]
+    fn keeps_the_extern_abi_string_as_code() {
+        assert_eq!(source_signals("extern \"C\" fn call() {}"), [Signal::Ffi]);
+        assert_eq!(
+            source_signals("pub extern \"C-unwind\" fn call() {}"),
+            [Signal::Ffi]
+        );
+        assert_eq!(
+            source_signals("unsafe extern \"C\" { fn call(); }"),
+            [Signal::UnsafeCode, Signal::Ffi]
+        );
+        assert_eq!(
+            source_signals("/* \"C\" */ extern \"C\" fn call() -> &'static str { \"text\" }"),
+            [Signal::Ffi]
+        );
+        assert_eq!(source_signals("let abi = \"extern \\\"C\\\"\";"), NONE);
+        assert_eq!(source_signals("call!(my_extern \"C\");"), NONE);
+    }
+
+    #[test]
+    fn repr_c_counts_only_in_code() {
+        assert_eq!(source_signals("// #[repr(C)]\nstruct Pair;"), NONE);
+        assert_eq!(
+            source_signals("/// Use `#[repr(C)]` here.\nstruct Pair;"),
+            NONE
+        );
+        assert_eq!(
+            source_signals("const DOC: &str = \"#[repr(u8, C)]\";"),
+            NONE
+        );
+        assert_eq!(
+            source_signals("// repr(\n#[repr(u8, /* C */ C)]\nenum Tag { A }"),
+            [Signal::Ffi]
         );
     }
 

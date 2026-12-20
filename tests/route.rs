@@ -223,6 +223,117 @@ fn repr_inside_identifier_or_nested_list_does_not_route_to_ffi_topic() {
     }
 }
 
+/// The file from issue #17: every signal word sits in a comment, doc comment or string.
+const SIGNAL_WORDS_OUTSIDE_CODE: &str = r#"//! This crate never calls `panic!` and has no `unsafe {}` blocks.
+// We removed the old `extern "C"` bindings and every `macro_rules!` helper.
+fn main() {
+    println!("async fn and static mut are not used here");
+}
+"#;
+
+#[test]
+fn signal_words_in_comments_and_strings_select_only_the_baseline() {
+    let dir = TestDir::new("signal-words-outside-code");
+    let file = dir.write("main.rs", SIGNAL_WORDS_OUTSIDE_CODE);
+    let doc = json_doc(&run(&["route", "--file", path_arg(&file), "--json"]));
+    assert_baseline(&doc);
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
+}
+
+#[test]
+fn each_comment_and_literal_form_hides_signals_but_not_the_code_after_it() {
+    let dir = TestDir::new("comment-literal-forms");
+    let cases = [
+        (
+            "line_comment.rs",
+            "// extern \"C\" macro_rules! async fn panic!() static mut #[test]\n",
+        ),
+        (
+            "nested_block_comment.rs",
+            "/* outer /* inner */ extern \"C\" macro_rules! async fn panic!() static mut */\n",
+        ),
+        (
+            "outer_doc_comment.rs",
+            "/// extern \"C\" macro_rules! async fn panic!() static mut #[test]\n",
+        ),
+        (
+            "inner_doc_comment.rs",
+            "//! extern \"C\" macro_rules! async fn panic!() static mut #[test]\n",
+        ),
+        (
+            "block_doc_comments.rs",
+            "/** extern \"C\" macro_rules! */\n/*! async fn panic!() static mut #[test] */\n",
+        ),
+        (
+            "string.rs",
+            r#"const S: &str = "say \"extern \"C\" macro_rules! async fn panic!() static mut\" \\";"#,
+        ),
+        (
+            "byte_string.rs",
+            r#"const B: &[u8] = b"extern \"C\" macro_rules! async fn panic!() static mut";"#,
+        ),
+        (
+            "raw_string.rs",
+            r#"const R: &str = r"macro_rules! async fn panic!() static mut #[test] \";"#,
+        ),
+        (
+            "raw_string_with_hashes.rs",
+            r###"const R: &str = r##"a "# b extern "C" macro_rules! async fn panic!() static mut"##;"###,
+        ),
+        (
+            "raw_byte_string.rs",
+            r##"const R: &[u8] = br#"extern "C" macro_rules! async fn panic!() static mut"#;"##,
+        ),
+        (
+            "c_string.rs",
+            r#"const C: &CStr = c"macro_rules! async fn panic!() static mut #[test]";"#,
+        ),
+        (
+            "char_literals.rs",
+            r#"const Q: char = '"'; const E: char = '\''; const B: u8 = b'"'; const S: &str = "extern \"C\" macro_rules! panic!()";"#,
+        ),
+        (
+            "lifetimes.rs",
+            "fn first<'a>(items: &'a [u8]) -> &'a u8 { &items[0] } // don't use extern \"C\" or macro_rules! here\n",
+        ),
+    ];
+    for (name, hidden) in cases {
+        let file = dir.write(
+            name,
+            &format!("{hidden}\nfn main() {{\n    unsafe {{}}\n}}\n"),
+        );
+        let doc = json_doc(&run(&["route", "--file", path_arg(&file), "--json"]));
+        assert_baseline(&doc);
+        assert_eq!(
+            ids(selected(&doc)),
+            ["M-UNSAFE-IMPLIES-UB", "M-UNSAFE", "M-UNSOUND"],
+            "case {name}"
+        );
+        assert_empty(topics(&doc));
+    }
+}
+
+#[test]
+fn extern_abi_string_still_routes_to_ffi_topic() {
+    let dir = TestDir::new("extern-abi");
+    let cases = [
+        ("c.rs", "pub extern \"C\" fn call() {}\n"),
+        ("c_unwind.rs", "pub extern \"C-unwind\" fn call() {}\n"),
+        (
+            "after_comment.rs",
+            "// \"C\" in a comment\npub extern \"C\" fn call() -> &'static str { \"text\" }\n",
+        ),
+    ];
+    for (name, contents) in cases {
+        let file = dir.write(name, contents);
+        let doc = json_doc(&run(&["route", "--file", path_arg(&file), "--json"]));
+        assert_baseline(&doc);
+        assert_empty(selected(&doc));
+        assert_eq!(slugs(topics(&doc)), ["ffi-guidelines"], "case {name}");
+    }
+}
+
 #[test]
 fn text_output_orders_sections_omits_empty_headings_and_prints_hint() {
     let file = fixture("unsafe.rs");

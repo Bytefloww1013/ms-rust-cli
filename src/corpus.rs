@@ -271,18 +271,17 @@ impl FenceState {
     /// the fenced block. Leaving the blockquote that contains an open fence
     /// closes that fence, and the line is then handled as unfenced.
     fn is_fenced(&mut self, line: &str) -> bool {
+        let prefix = blockquote_prefix(line);
         if let Some(open) = self.open {
-            let (depth, rest) = blockquote_prefix(line);
-            if depth < open.blockquote_depth {
-                self.open = None;
-            } else {
-                if closes_fence(&open, (depth, rest)) {
+            if prefix.0 >= open.blockquote_depth {
+                if closes_fence(&open, prefix) {
                     self.open = None;
                 }
                 return true;
             }
+            self.open = None;
         }
-        if let Some(open) = opening_fence(line) {
+        if let Some(open) = opening_fence(prefix) {
             self.open = Some(open);
             return true;
         }
@@ -331,9 +330,9 @@ fn fence_marker((depth, rest): (usize, Option<&str>)) -> Option<(char, usize, &s
     Some((marker, length, &rest[length..], depth))
 }
 
-/// Parse a Markdown opening code fence delimiter.
-fn opening_fence(line: &str) -> Option<Fence> {
-    let (marker, length, info, blockquote_depth) = fence_marker(blockquote_prefix(line))?;
+/// Parse a Markdown opening code fence delimiter from a blockquote prefix.
+fn opening_fence(prefix: (usize, Option<&str>)) -> Option<Fence> {
+    let (marker, length, info, blockquote_depth) = fence_marker(prefix)?;
     if marker == '`' && info.contains('`') {
         return None;
     }
@@ -530,4 +529,18 @@ fn extract_tag(line: &str, tag: &str) -> Option<String> {
     let rest = trimmed.strip_prefix(&opening)?;
     let inner = rest.strip_suffix(&closing)?;
     Some(inner.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FenceState;
+
+    #[test]
+    fn fence_state_accepts_four_spaces_after_blockquote_marker() {
+        let mut fence = FenceState::default();
+        assert!(fence.is_fenced(">    > ```rust"));
+        assert!(fence.is_fenced(">    > let value = 1;"));
+        assert!(fence.is_fenced(">    > ```"));
+        assert!(!fence.is_fenced("## After (M-AFTER) { #M-AFTER }"));
+    }
 }

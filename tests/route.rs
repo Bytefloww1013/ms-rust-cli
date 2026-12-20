@@ -1620,6 +1620,21 @@ fn task_phrase_does_not_match_across_a_full_stop() {
 }
 
 #[test]
+fn task_new_crate_phrase_selects_latest_edition() {
+    assert_task_selects("create a new crate", "M-LATEST-EDITION");
+}
+
+#[test]
+fn task_spawn_a_task_phrase_selects_yield_points() {
+    assert_task_selects("spawn a task on tokio", "M-YIELD-POINTS");
+}
+
+#[test]
+fn task_method_or_a_function_phrase_selects_regular_fn() {
+    assert_task_selects("should this be a method or a function", "M-REGULAR-FN");
+}
+
+#[test]
 fn task_phrase_terms_join_the_words_outside_a_named_id() {
     // M-LINT-OVERRIDE-EXPECT scores 177.0, so the first floor of 70.8 drops
     // M-TYPES-SEND at 59.35. Only the search of the other words selects it.

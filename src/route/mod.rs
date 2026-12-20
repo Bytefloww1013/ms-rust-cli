@@ -65,12 +65,14 @@ const TASK_MIN_SCORE: f64 = 6.0;
 /// keep their existing ranking and acceptance tests.
 ///
 /// Listing `new`, `function` and `task` keeps `"add a new subcommand"`,
-/// `"refactor this function"`, `"finish the task"` and `"run the task"` quiet,
-/// at the known cost of `M-LATEST-EDITION` for `"create a new crate"`,
-/// `M-REGULAR-FN` for `"should this be a method or a function"` and
-/// `M-YIELD-POINTS` for `"spawn a task on tokio"`, while `tasks` stays unlisted
-/// so `"spawn tasks on tokio"` and other async work still reach
-/// `M-YIELD-POINTS`.
+/// `"refactor this function"`, `"finish the task"` and `"run the task"` quiet.
+/// Some guidelines have one of these words as their key word. Entries in
+/// [`TASK_PHRASES`] bring them back for one wording each: `M-LATEST-EDITION`
+/// for `"create a new crate"`, `M-YIELD-POINTS` for `"spawn a task on tokio"`
+/// and `M-REGULAR-FN` for `"should this be a method or a function"`. Other
+/// wordings, such as `"should this be a function or a method"`, still lose
+/// them. `tasks` stays unlisted, so `"spawn tasks on tokio"` and other async
+/// work still reach `M-YIELD-POINTS`.
 const TASK_STOP_WORDS: &[&str] = &[
     "about",
     "add",
@@ -251,9 +253,14 @@ struct TaskPhrase {
 /// is the right answer for nearly every task that contains the phrase, and
 /// route a few such tasks with `msrust route --task` before you add it.
 ///
+/// Give each phrase a word that [`TASK_STOP_WORDS`] does not list. That word
+/// stays in the query, so the query never shrinks to a lone term, which
+/// [`exact_id_matches`] would read as a guideline id.
+///
 /// Phrases match whole words without stemming. Plural forms such as
 /// `minimum supported rust versions` are left out on purpose, to keep the
-/// table small.
+/// table small. Other wordings of an entry, such as `spawn the task` or
+/// `function or a method`, are left out for the same reason.
 ///
 /// - `thread safe`, `thread safety` and `threadsafe`: Rust marks thread-safe
 ///   types with `Send`, and `M-TYPES-SEND` ("Types are Send") contains none
@@ -265,6 +272,19 @@ struct TaskPhrase {
 ///   phrase alone score `M-MACRO-VERSION-PIN` and `M-CRATES-IN-WORKSPACE`
 ///   above it. `supported` is a stop word, so the first phrase matches only on
 ///   the raw task.
+/// - `new crate`: `new` is a stop word, so `crate` alone matches the crate
+///   layout guidelines and not `M-LATEST-EDITION` ("New crates target latest
+///   edition"). The term `edition` comes from its title. It also selects the
+///   guideline for a task about a new dependency, such as `"try a new crate
+///   for JSON parsing"`. Such tasks matched only crate layout guidelines
+///   before.
+/// - `spawn a task`: `task` is a stop word, and `M-YIELD-POINTS` ("Long-running
+///   tasks should have yield points") shares no other word with `"spawn a task
+///   on tokio"`. The term `task` puts the stop word back for this phrase only.
+/// - `method or a function`: `function` is a stop word. The term `regular`
+///   comes from the title of `M-REGULAR-FN` ("Prefer regular over associated
+///   functions"). The term `function` would also select `M-ASYNC-FN` and
+///   `M-ASYNC-STACK-SIZE`.
 const TASK_PHRASES: &[TaskPhrase] = &[
     TaskPhrase {
         phrase: "thread safe",
@@ -285,6 +305,18 @@ const TASK_PHRASES: &[TaskPhrase] = &[
     TaskPhrase {
         phrase: "minimum rust version",
         terms: &["msrv"],
+    },
+    TaskPhrase {
+        phrase: "new crate",
+        terms: &["edition"],
+    },
+    TaskPhrase {
+        phrase: "spawn a task",
+        terms: &["task"],
+    },
+    TaskPhrase {
+        phrase: "method or a function",
+        terms: &["regular"],
     },
 ];
 

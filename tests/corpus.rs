@@ -483,6 +483,10 @@ Body after.
 
 #[test]
 fn blockquote_prefix_consumes_optional_space_after_marker() {
+    // `Corpus::parse` keeps these lines and sections whether or not the
+    // optional space after `>` is consumed, so this test cannot catch that
+    // regression. The direct check is the unit test
+    // `corpus::tests::fence_state_accepts_four_spaces_after_blockquote_marker`.
     let text = "\
 # Doc
 

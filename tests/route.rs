@@ -1590,8 +1590,33 @@ fn task_minimum_supported_rust_version_phrase_selects_msrv() {
 }
 
 #[test]
+fn task_threadsafe_phrase_selects_types_send() {
+    assert_task_selects("make this threadsafe", "M-TYPES-SEND");
+}
+
+#[test]
+fn task_minimum_rust_version_phrase_selects_msrv() {
+    assert_task_selects("raise the minimum rust version", "M-MSRV");
+}
+
+#[test]
 fn task_phrase_matches_hyphenated_words_in_any_case() {
     assert_task_selects("make it Thread-Safe", "M-TYPES-SEND");
+}
+
+#[test]
+fn task_phrase_does_not_match_across_a_full_stop() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "Add a worker thread. Safe shutdown on drop.",
+        "--json",
+    ]));
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        !selected_ids.contains(&"M-TYPES-SEND"),
+        "selected: {selected_ids:?}"
+    );
 }
 
 #[test]

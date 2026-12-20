@@ -227,6 +227,47 @@ const TASK_STOP_WORDS: &[&str] = &[
     "wrote",
 ];
 
+/// A task phrase and the corpus terms that it means.
+struct TaskPhrase {
+    /// Lowercase words separated by single spaces, matched in order as whole
+    /// words of the task.
+    phrase: &'static str,
+    /// Words that the task query gains when the phrase matches.
+    terms: &'static [&'static str],
+}
+
+/// Plain task phrases for guidelines that use a Rust term instead.
+///
+/// Task text reaches a guideline only through words that both share. When a
+/// task contains a phrase, its terms join the query, and [`search`] scores them
+/// with the other task words, so no entry names a guideline id. Phrases match
+/// the raw task, before [`TASK_STOP_WORDS`] drops any word, so an entry may
+/// hold a stop word.
+///
+/// - `thread safe` and `thread safety`: Rust marks thread-safe types with
+///   `Send`, and `M-TYPES-SEND` ("Types are Send") contains neither phrase.
+///   `sync` is left out: `M-TYPES-SEND` lacks it, and the corpus uses it only
+///   in code, in `unsafe impl Sync` in `M-UNSOUND` and in `std::sync` imports
+///   in `M-AVOID-STATICS` and `M-DI-HIERARCHY`.
+/// - `minimum supported rust version`: the body of `M-MSRV` defines `MSRV` as
+///   this phrase, but the words alone score `M-MACRO-VERSION-PIN`,
+///   `M-CRATES-IN-WORKSPACE` and `M-AVOID-STATICS` above it. `supported` is a
+///   stop word, so this phrase matches only on the raw task.
+const TASK_PHRASES: &[TaskPhrase] = &[
+    TaskPhrase {
+        phrase: "thread safe",
+        terms: &["send"],
+    },
+    TaskPhrase {
+        phrase: "thread safety",
+        terms: &["send"],
+    },
+    TaskPhrase {
+        phrase: "minimum supported rust version",
+        terms: &["msrv"],
+    },
+];
+
 /// Maximum number of `.rs` files read during one repository scan.
 pub(crate) const MAX_RS_FILES: usize = 2000;
 
@@ -380,8 +421,15 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
 /// [`TASK_LEFTOVER_SCORE_RATIO`], so the high score of the named id does not
 /// hide what those words match. The second search adds only guidelines that
 /// are not selected yet.
+///
+/// The terms of each [`TASK_PHRASES`] entry that the task contains join the
+/// query before both searches. The second search therefore scores them with
+/// the other words outside the named ids, so `"follow M-LINT-OVERRIDE-EXPECT
+/// and keep it thread safe"` still reaches `M-TYPES-SEND`, which scores below
+/// the floor that the named id sets. A reason can show such a term, such as
+/// `send`, although the task does not contain it.
 fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, Vec<String>>) {
-    let query = filter_task_text(corpus, task);
+    let query = add_phrase_terms(task, filter_task_text(corpus, task));
     if query.is_empty() {
         return;
     }
@@ -506,6 +554,34 @@ fn filter_task_text(corpus: &Corpus, task: &str) -> String {
         }
     }
     kept.join(" ")
+}
+
+/// Return `query` followed by the terms of each [`TASK_PHRASES`] entry in
+/// `task`.
+///
+/// A phrase matches when its words occur in order as whole words of `task`.
+/// Case is ignored, and words split at every non-alphanumeric character, so
+/// `Thread-Safe` matches the phrase `thread safe` but `thread safety` does
+/// not. Returns `query` unchanged when no phrase matches.
+fn add_phrase_terms(task: &str, mut query: String) -> String {
+    let lowered = task.to_lowercase();
+    let words: Vec<&str> = lowered
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    for entry in TASK_PHRASES {
+        let phrase: Vec<&str> = entry.phrase.split(' ').collect();
+        if !words.windows(phrase.len()).any(|window| window == phrase) {
+            continue;
+        }
+        for term in entry.terms {
+            if !query.is_empty() {
+                query.push(' ');
+            }
+            query.push_str(term);
+        }
+    }
+    query
 }
 
 /// Read a file as UTF-8 text, naming the path on failure.
@@ -1349,5 +1425,57 @@ patched = { path = "patched" }
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("crates/[a"), "{warnings:?}");
         assert!(includes(&bad_glob, "crates/b"));
+    }
+}
+
+#[cfg(test)]
+mod task_phrase_tests {
+    use super::{TASK_PHRASES, add_phrase_terms};
+    use crate::corpus::corpus;
+    use crate::search::{SearchOptions, search};
+
+    #[test]
+    fn every_task_phrase_term_exists_in_the_corpus() {
+        let corpus = corpus();
+        let options = SearchOptions {
+            limit: 1,
+            topic: None,
+        };
+        for entry in TASK_PHRASES {
+            let phrase = entry.phrase;
+            assert!(
+                phrase.split(' ').all(|word| {
+                    !word.is_empty()
+                        && word
+                            .chars()
+                            .all(|ch| ch.is_alphanumeric() && !ch.is_uppercase())
+                }),
+                "phrase {phrase:?} is not lowercase words separated by single spaces"
+            );
+            assert!(!entry.terms.is_empty(), "phrase {phrase:?} has no terms");
+            for term in entry.terms {
+                let hits = search(corpus, term, &options);
+                assert!(
+                    hits.first().is_some_and(|hit| hit.score > 0.0),
+                    "missing corpus term {term:?} for phrase {phrase:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phrases_match_whole_words_in_order() {
+        assert_eq!(
+            add_phrase_terms("make it Thread-Safe!", "make".to_owned()),
+            "make send"
+        );
+        assert_eq!(add_phrase_terms("thread safe", String::new()), "send");
+        for task in ["threads safe", "thread safely", "safe thread", "threadsafe"] {
+            assert_eq!(
+                add_phrase_terms(task, "query".to_owned()),
+                "query",
+                "task: {task:?}"
+            );
+        }
     }
 }

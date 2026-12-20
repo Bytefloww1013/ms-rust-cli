@@ -378,7 +378,8 @@ fn is_exact_id_candidate(word: &str, single_word: bool) -> bool {
 /// Irregular stems that the suffix rules would split from related forms.
 ///
 /// The plural rule turns `alias` into `alia` while `aliases` reaches `alias`.
-const IRREGULAR_STEMS: &[(&str, &str)] = &[("alias", "alias")];
+/// The `ing` rule turns `panicking` into `panick`, away from `panic`.
+const IRREGULAR_STEMS: &[(&str, &str)] = &[("alias", "alias"), ("panicking", "panic")];
 
 /// Strip simple English plural, `ing`, and `ed` suffixes and normalize silent `e`.
 fn stem(token: &str) -> String {

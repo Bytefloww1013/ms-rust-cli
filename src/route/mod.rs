@@ -274,10 +274,10 @@ struct TaskPhrase {
 ///   the raw task.
 /// - `new crate`: `new` is a stop word, so `crate` alone matches the crate
 ///   layout guidelines and not `M-LATEST-EDITION` ("New crates target latest
-///   edition"). The term `edition` comes from its title. It also selects the
-///   guideline for a task about a new dependency, such as `"try a new crate
-///   for JSON parsing"`. Such tasks matched only crate layout guidelines
-///   before.
+///   edition"). The term `edition` comes from its title. A task about a new
+///   dependency, such as `"pull in a new crate for logging"`, also selects
+///   the guideline, and its high score can push a fitting hit such as
+///   `M-LOG-NOT-PRINT` below the floor.
 /// - `spawn a task`: `task` is a stop word, and `M-YIELD-POINTS` ("Long-running
 ///   tasks should have yield points") shares no other word with `"spawn a task
 ///   on tokio"`. The term `task` puts the stop word back for this phrase only.

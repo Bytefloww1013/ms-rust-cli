@@ -5,7 +5,7 @@
   "profile": "minimal",
   "project": "ms-rust-cli",
   "repo_type": "cli",
-  "visibility": "private",
+  "visibility": "public",
   "allowed_top_level": [
     ".editorconfig",
     ".gitattributes",

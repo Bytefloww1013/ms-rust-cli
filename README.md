@@ -4,22 +4,18 @@
 The guidelines are embedded in the binary, so commands work offline and return
 plain Markdown or JSON.
 
+This is an independent tool. Microsoft did not write it and does not endorse it.
+
 ## Install
 
-The tool needs a Rust toolchain (see [rust-toolchain.toml](rust-toolchain.toml)).
-Install the binary from a checkout:
+Install the binary with Rust 1.89 or later. The last argument names the
+package, because the test fixtures in the repository are packages too:
 
 ```bash
-cargo install --path .
+cargo install --locked --git https://github.com/Bytefloww1013/ms-rust-cli ms-rust-cli
 ```
 
-To install from the repository, use:
-
-```bash
-cargo install --git https://github.com/Bytefloww1013/ms-rust-cli
-```
-
-The repository is private, so the git form needs access to it.
+Then check the embedded guidelines with `msrust info`.
 
 ## Commands
 
@@ -156,6 +152,14 @@ The [guidelines-drift workflow](.github/workflows/guidelines-drift.yml) runs the
 check weekly and on manual dispatch. It fails when the copy has drifted.
 
 ## Development
+
+Install the binary from a checkout:
+
+```bash
+cargo install --path .
+```
+
+The checkout uses the stable toolchain that [rust-toolchain.toml](rust-toolchain.toml) names.
 
 Run all repository checks:
 

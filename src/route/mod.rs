@@ -1225,12 +1225,11 @@ patched = { path = "patched" }
 
     #[test]
     fn repeated_double_star_globs_fail_without_backtracking_forever() {
-        let pattern = ["**"; 12].join("/");
+        // A literal between the `**` segments stops `glob` from merging them,
+        // so each `**` can take any number of the `a` directories.
+        let pattern = ["**/a"; 12].join("/");
         let (scope, _) = scope(&format!("[workspace]\nmembers = [\"{pattern}/x\"]\n"));
-        let deep = (0..30)
-            .map(|index| format!("d{index}"))
-            .collect::<Vec<_>>()
-            .join("/");
+        let deep = ["a"; 30].join("/");
         assert!(!includes(&scope, &deep));
         assert!(includes(&scope, &format!("{deep}/x")));
     }

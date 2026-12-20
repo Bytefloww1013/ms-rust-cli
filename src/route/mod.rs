@@ -1018,3 +1018,234 @@ struct RepoSignals {
     /// One-line warnings for entries skipped during the walk.
     warnings: Vec<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{RepoScope, normalize_path};
+
+    /// Parse `text` as the manifest of a repository that the walk reaches as
+    /// `repo` and that resolves to `/work/repo`.
+    fn scope(text: &str) -> (RepoScope, Vec<String>) {
+        let mut warnings = Vec::new();
+        let scope = RepoScope::parse(
+            text,
+            Path::new("repo"),
+            PathBuf::from("/work/repo"),
+            &mut warnings,
+        );
+        (scope, warnings)
+    }
+
+    /// Return `true` when `scope` includes the package in `relative`.
+    fn includes(scope: &RepoScope, relative: &str) -> bool {
+        scope.includes(&Path::new("repo").join(relative))
+    }
+
+    #[test]
+    fn normalize_path_removes_dots_and_keeps_leading_parents() {
+        for (path, expected) in [
+            ("../../Cargo.toml", "../../Cargo.toml"),
+            ("sub/../helper", "helper"),
+            ("./a/./b", "a/b"),
+            ("a/../../b", "../b"),
+            ("/a/b/../c", "/a/c"),
+            ("/..", "/"),
+            ("/a/../../b", "/b"),
+        ] {
+            assert_eq!(
+                normalize_path(Path::new(path)),
+                PathBuf::from(expected),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_dependencies_come_only_from_dependency_tables() {
+        let (scope, warnings) = scope(
+            r#"
+[package]
+name = "root"
+
+[package.metadata.demo]
+path = "meta"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tool"
+path = "src/main.rs"
+
+[workspace.metadata]
+fixture = { path = "workspace-meta" }
+
+[dependencies]
+inline = { path = "inline" }
+dotted.path = "dotted"
+version-only = "1"
+nested = { version = "1", features = { path = "nested-feature" } }
+
+[dependencies.table]
+path = "table"
+
+[dev-dependencies]
+dev = { path = "dev" }
+
+[build-dependencies]
+build = { path = "build" }
+
+[target.'cfg(unix)'.dependencies]
+unix = { path = "unix" }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-dev = { path = "windows-dev" }
+
+[workspace.dependencies]
+shared = { path = "shared" }
+
+[patch.crates-io]
+patched = { path = "patched" }
+"#,
+        );
+        assert_eq!(warnings, Vec::<String>::new());
+        for dir in [
+            "inline",
+            "dotted",
+            "table",
+            "dev",
+            "build",
+            "unix",
+            "windows-dev",
+            "shared",
+        ] {
+            assert!(includes(&scope, dir), "{dir} should be included");
+        }
+        for dir in [
+            "meta",
+            "workspace-meta",
+            "src/lib.rs",
+            "src/main.rs",
+            "version-only",
+            "nested-feature",
+            "patched",
+        ] {
+            assert!(!includes(&scope, dir), "{dir} should be skipped");
+        }
+    }
+
+    #[test]
+    fn workspace_tables_in_strings_and_dotted_keys_follow_toml() {
+        let (quoted, _) = scope(
+            "[package]\nname = \"root\"\ndescription = \"\"\"\n[workspace]\nmembers = [\"vendor\"]\n\"\"\"\n",
+        );
+        assert!(!includes(&quoted, "vendor"));
+
+        let (dotted, _) = scope("workspace.members = [\"crates/*\"]\n");
+        assert!(includes(&dotted, "crates/a"));
+
+        let (multi_line, _) = scope(
+            "[workspace]\nmembers = [\n    \"crates/*\", # comment with ] and '\n    'tools/x',\n]\n",
+        );
+        assert!(includes(&multi_line, "crates/a"));
+        assert!(includes(&multi_line, "tools/x"));
+    }
+
+    #[test]
+    fn member_globs_match_one_directory_level_per_segment() {
+        let (scope, warnings) = scope(
+            "[workspace]\nmembers = [\"crates/*\", \"tools/[ab]?\", \"deep/**/leaf\", \"./dot/x\"]\n",
+        );
+        assert_eq!(warnings, Vec::<String>::new());
+        for dir in [
+            "crates/a",
+            "tools/a1",
+            "tools/bz",
+            "deep/leaf",
+            "deep/x/y/leaf",
+            "dot/x",
+        ] {
+            assert!(includes(&scope, dir), "{dir} should match");
+        }
+        for dir in [
+            "crates/a/b",
+            "crates",
+            "tools/c1",
+            "tools/a",
+            "deep/x/other",
+            "other/a",
+        ] {
+            assert!(!includes(&scope, dir), "{dir} should not match");
+        }
+    }
+
+    #[test]
+    fn exclude_skips_every_package_inside_the_directory() {
+        let (scope, _) = scope(
+            "[workspace]\nmembers = [\"crates/*\", \"crates/*/inner\"]\nexclude = [\"crates/excluded\"]\n",
+        );
+        assert!(includes(&scope, "crates/included"));
+        assert!(includes(&scope, "crates/included/inner"));
+        assert!(!includes(&scope, "crates/excluded"));
+        assert!(!includes(&scope, "crates/excluded/inner"));
+    }
+
+    #[test]
+    fn exclude_is_a_directory_not_a_glob() {
+        let (scope, _) =
+            scope("[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/ex*\"]\n");
+        assert!(includes(&scope, "crates/excluded"));
+    }
+
+    #[test]
+    fn member_directories_and_path_dependencies_override_exclude() {
+        let (scope, _) = scope(
+            "[workspace]\nmembers = [\"crates/*\", \"crates/kept\"]\nexclude = [\"crates\", \"vendor\"]\n\n\
+             [dependencies]\nhelper = { path = \"vendor/helper\" }\n",
+        );
+        assert!(includes(&scope, "crates/kept"));
+        assert!(!includes(&scope, "crates/other"));
+        assert!(includes(&scope, "vendor/helper"));
+        assert!(!includes(&scope, "vendor/other"));
+    }
+
+    #[test]
+    fn entries_resolve_against_the_real_root() {
+        let (scope, _) = scope(
+            "[workspace]\nmembers = [\"../../*\", \"../repo/crates/*\"]\n\n\
+             [dependencies]\nescape = { path = \"../../sub\" }\nback = { path = \"../repo/back\" }\n",
+        );
+        assert!(!includes(&scope, "sub"));
+        assert!(includes(&scope, "crates/a"));
+        assert!(includes(&scope, "back"));
+        assert!(!scope.includes(&Path::new("elsewhere").join("crates/a")));
+    }
+
+    #[test]
+    fn repeated_double_star_globs_fail_without_backtracking_forever() {
+        let pattern = ["**"; 12].join("/");
+        let (scope, _) = scope(&format!("[workspace]\nmembers = [\"{pattern}/x\"]\n"));
+        let deep = (0..30)
+            .map(|index| format!("d{index}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(!includes(&scope, &deep));
+        assert!(includes(&scope, &format!("{deep}/x")));
+    }
+
+    #[test]
+    fn invalid_toml_or_member_glob_adds_a_warning() {
+        let (scope_from_bad_toml, warnings) =
+            scope("[dependencies\nhelper = { path = \"helper\" }\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("repo/Cargo.toml"), "{warnings:?}");
+        assert!(!includes(&scope_from_bad_toml, "helper"));
+
+        let (bad_glob, warnings) = scope("[workspace]\nmembers = [\"crates/[a\", \"crates/b\"]\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("crates/[a"), "{warnings:?}");
+        assert!(includes(&bad_glob, "crates/b"));
+    }
+}

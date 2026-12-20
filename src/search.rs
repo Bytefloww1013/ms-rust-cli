@@ -472,6 +472,11 @@ mod tests {
     }
 
     #[test]
+    fn stemmer_maps_panicking_to_panic() {
+        assert_eq!(stem("panicking"), "panic");
+    }
+
+    #[test]
     fn stemmer_collapses_doubled_consonants_and_silent_e() {
         assert_eq!(stem("logging"), "log");
         assert_eq!(stem("logging"), stem("log"));

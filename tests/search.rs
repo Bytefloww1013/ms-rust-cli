@@ -311,6 +311,18 @@ fn search_command_panics_and_panic_print_the_same_first_hit() {
 }
 
 #[test]
+fn search_command_treats_alias_like_its_plural() {
+    let singular = run(&["search", "alias"]);
+    let plural = run(&["search", "aliases"]);
+    assert_eq!(singular.status.code(), Some(0));
+    assert_eq!(plural.status.code(), Some(0));
+    assert_eq!(stderr(&singular), "");
+    assert_eq!(stderr(&plural), "");
+    assert_ne!(stdout(&singular), "", "query alias matched nothing");
+    assert_eq!(stdout(&singular), stdout(&plural));
+}
+
+#[test]
 fn search_command_no_hit_exits_one_with_one_stderr_line() {
     let output = run(&["search", "zzzzqqqq"]);
     assert_eq!(output.status.code(), Some(1));

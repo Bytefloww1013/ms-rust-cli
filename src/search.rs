@@ -64,7 +64,8 @@ impl Default for SearchOptions {
 pub struct Hit<'a> {
     /// Matched guideline, borrowed from the searched corpus.
     pub guideline: &'a Guideline,
-    /// Relevance score; higher scores rank first.
+    /// Relevance score; higher scores rank first, except that exact id
+    /// matches rank first whatever their score.
     pub score: f64,
 }
 
@@ -374,8 +375,16 @@ fn is_exact_id_candidate(word: &str, single_word: bool) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("m-"))
 }
 
+/// Irregular stems that the suffix rules would split from related forms.
+///
+/// The plural rule turns `alias` into `alia` while `aliases` reaches `alias`.
+const IRREGULAR_STEMS: &[(&str, &str)] = &[("alias", "alias")];
+
 /// Strip simple English plural, `ing`, and `ed` suffixes and normalize silent `e`.
 fn stem(token: &str) -> String {
+    if let Some((_, irregular)) = IRREGULAR_STEMS.iter().find(|(word, _)| *word == token) {
+        return (*irregular).to_owned();
+    }
     let mut stem = token;
     if stem.ends_with("ies") && stem.len() > 4 {
         let mut result = String::with_capacity(stem.len());
@@ -453,6 +462,12 @@ mod tests {
         assert_eq!(stem("classes"), "class");
         assert_eq!(stem("handling"), "handl");
         assert_eq!(stem("handled"), "handl");
+    }
+
+    #[test]
+    fn stemmer_keeps_alias_like_its_plural() {
+        assert_eq!(stem("alias"), "alias");
+        assert_eq!(stem("aliases"), "alias");
     }
 
     #[test]

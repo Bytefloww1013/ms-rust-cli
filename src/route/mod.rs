@@ -3,7 +3,7 @@
 mod rules;
 mod signals;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -11,14 +11,14 @@ use std::path::{Component, Path, PathBuf};
 use glob::{MatchOptions, Pattern};
 use toml::{Table, Value};
 
-use crate::corpus::Corpus;
+use crate::corpus::{Corpus, GuidelineId};
 use crate::error::CliError;
-use crate::search::{SearchOptions, exact_id_matches, matched_query_words, search};
+use crate::search::{SearchOptions, exact_id_matches, matched_query_words, search, trim_id_word};
 
 use rules::{RULES, Signal, Target};
 use signals::Manifest;
 
-/// Maximum number of task search hits that route to guidelines.
+/// Maximum number of hits that each task search routes to guidelines.
 const TASK_HITS: usize = 5;
 
 /// Minimum score fraction of the top task hit required to keep a hit.
@@ -32,6 +32,21 @@ const TASK_HITS: usize = 5;
 /// libraries"`, while dropping weak tail hits such as `M-OOBE` (0.32),
 /// `M-CARGO-WORKSPACE` (0.16), and `M-UNSOUND` (0.10).
 const TASK_SCORE_RATIO: f64 = 0.4;
+
+/// Minimum score fraction of the top hit required to keep a hit for the task
+/// words outside the guideline ids that the task names.
+///
+/// These words get their own search, so the high score of a named id does not
+/// set their floor. The ratio is stricter than [`TASK_SCORE_RATIO`]. For
+/// `"set target-cpu for release builds"`, the words `for release builds` score
+/// `M-BUILD-RESULT` at 46.69 and `M-SHRINK-TO-FIT` at 18.97, a fraction of
+/// 0.41, so `0.4` would select `M-SHRINK-TO-FIT`. `0.5` sets the floor at 23.34
+/// and drops it. For `"static-verification for unsafe code"`, `0.5` still
+/// keeps `M-UNSAFE`, the top hit, and `M-UNSAFE-IMPLIES-UB` at 0.98 of it.
+/// The cost is some secondary hits that `0.4` keeps: for
+/// `"M-STATIC-VERIFICATION add logging to the http client"`, `0.5` drops
+/// `M-LOG-OVERHEAD` (0.49) and `M-LOG-NOT-PRINT` (0.42).
+const TASK_LEFTOVER_SCORE_RATIO: f64 = 0.5;
 
 /// Minimum absolute search score required to keep a task hit.
 ///
@@ -360,33 +375,98 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
 ///
 /// A guideline id that the task names is always kept. The top score is taken
 /// over every hit, named ones included, so a named id never lowers the
-/// floor for the other hits.
+/// floor for the other hits. When the task names an id, a second search scores
+/// the other task words on their own, with a floor from
+/// [`TASK_LEFTOVER_SCORE_RATIO`], so the high score of the named id does not
+/// hide what those words match. The second search adds only guidelines that
+/// are not selected yet.
 fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, Vec<String>>) {
     let query = filter_task_text(corpus, task);
     if query.is_empty() {
         return;
     }
+    let named = exact_id_matches(&query);
+    for (id, reason) in task_hit_reasons(corpus, &query, TASK_SCORE_RATIO, &named) {
+        add_reason(reasons, id.as_str(), &reason);
+    }
+    let Some(leftover) = words_outside_named_ids(corpus, &query, &named) else {
+        return;
+    };
+    let leftover_hits = task_hit_reasons(
+        corpus,
+        &leftover,
+        TASK_LEFTOVER_SCORE_RATIO,
+        &HashSet::new(),
+    );
+    for (id, reason) in leftover_hits {
+        if !reasons.contains_key(id.as_str()) {
+            add_reason(reasons, id.as_str(), &reason);
+        }
+    }
+}
+
+/// Return the reason for each search hit of `query` that clears its floor.
+///
+/// The floor is `ratio` times the top score, and at least [`TASK_MIN_SCORE`].
+/// The top score is the highest score of all hits, exempt ones included. The
+/// result keeps a hit whose id is in `exempt` even when it scores below the
+/// floor, and leaves out a hit that matches no query word.
+fn task_hit_reasons<'a>(
+    corpus: &'a Corpus,
+    query: &str,
+    ratio: f64,
+    exempt: &HashSet<GuidelineId>,
+) -> Vec<(&'a GuidelineId, String)> {
     let options = SearchOptions {
         limit: TASK_HITS,
         topic: None,
     };
-    let hits = search(corpus, &query, &options);
-    let named = exact_id_matches(&query);
+    let hits = search(corpus, query, &options);
     let top_score = hits.iter().map(|hit| hit.score).reduce(f64::max);
-    let floor = top_score.map_or(TASK_MIN_SCORE, |top| {
-        TASK_MIN_SCORE.max(top * TASK_SCORE_RATIO)
-    });
-    for hit in hits {
-        if !named.contains(&hit.guideline.id) && hit.score < floor {
-            continue;
-        }
-        let words = matched_query_words(&query, hit.guideline);
-        if words.is_empty() {
-            continue;
-        }
-        let reason = format!("task text matches: {}", words.join(" "));
-        add_reason(reasons, hit.guideline.id.as_str(), &reason);
-    }
+    let floor = top_score.map_or(TASK_MIN_SCORE, |top| TASK_MIN_SCORE.max(top * ratio));
+    hits.into_iter()
+        .filter(|hit| exempt.contains(&hit.guideline.id) || hit.score >= floor)
+        .filter_map(|hit| {
+            let words = matched_query_words(query, hit.guideline);
+            (!words.is_empty()).then(|| {
+                let reason = format!("task text matches: {}", words.join(" "));
+                (&hit.guideline.id, reason)
+            })
+        })
+        .collect()
+}
+
+/// Return the words of `query` that do not name a guideline in `named`.
+///
+/// Returns `None` when every word names one, and when no word does, because
+/// then the result would equal `query`. A word names a guideline only when
+/// [`Corpus::guideline`] resolves it, so `thread-safe` stays in the result even
+/// when `named` holds `M-THREAD-SAFE`, an id that the corpus lacks. A bare
+/// word that resolves to a named id also leaves the result, so
+/// `"M-UNSAFE unsafe performance"` searches only `performance`. Words are
+/// trimmed as [`exact_id_matches`] trims them, so both see the same word
+/// boundaries.
+fn words_outside_named_ids(
+    corpus: &Corpus,
+    query: &str,
+    named: &HashSet<GuidelineId>,
+) -> Option<String> {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let leftover: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|word| {
+            corpus
+                .guideline(trim_id_word(word))
+                .is_none_or(|guideline| !named.contains(&guideline.id))
+        })
+        .collect();
+    (!leftover.is_empty() && leftover.len() < words.len()).then(|| leftover.join(" "))
+}
+
+/// Trim characters other than alphanumerics and `-` from both ends of `raw`.
+fn trim_task_word(raw: &str) -> &str {
+    raw.trim_matches(|ch: char| !(ch.is_alphanumeric() || ch == '-'))
 }
 
 /// Drop generic task verbs and filler from `task` before search.
@@ -401,7 +481,7 @@ fn add_task_reasons(corpus: &Corpus, task: &str, reasons: &mut HashMap<String, V
 fn filter_task_text(corpus: &Corpus, task: &str) -> String {
     let mut kept: Vec<String> = Vec::new();
     for raw in task.split_whitespace() {
-        let word = raw.trim_matches(|ch: char| !(ch.is_alphanumeric() || ch == '-'));
+        let word = trim_task_word(raw);
         if word.is_empty() {
             continue;
         }

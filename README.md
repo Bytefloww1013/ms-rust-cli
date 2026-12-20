@@ -12,7 +12,7 @@ Install the binary with Rust 1.89 or later. The last argument names the
 package, because the test fixtures in the repository are packages too:
 
 ```bash
-cargo install --git https://github.com/Bytefloww1013/ms-rust-cli ms-rust-cli
+cargo install --locked --git https://github.com/Bytefloww1013/ms-rust-cli ms-rust-cli
 ```
 
 Then check the embedded guidelines with `msrust info`.

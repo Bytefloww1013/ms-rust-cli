@@ -296,7 +296,7 @@ pub struct RouteResult {
 /// # Errors
 ///
 /// Returns a file error when a requested file cannot be read or when the
-/// repository path is missing, not a directory, or cannot be opened.
+/// repository path is missing, not a directory, or cannot be scanned.
 ///
 /// # Examples
 ///

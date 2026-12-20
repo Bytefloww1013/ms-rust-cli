@@ -119,8 +119,39 @@ pub(crate) fn has_ffi(text: &str) -> bool {
     text.contains("extern \"C\"")
         || text.contains("extern \"C-unwind\"")
         || text.contains("no_mangle")
-        || text.contains("repr(C)")
-        || text.contains("repr(C,")
+        || has_repr_c(text)
+}
+
+/// Return `true` when a `repr(...)` attribute names `C` at any list position.
+fn has_repr_c(text: &str) -> bool {
+    const MARKER: &str = "repr(";
+    text.match_indices(MARKER).any(|(index, _)| {
+        let list = &text[index + MARKER.len()..];
+        let Some(end) = matching_close_paren(list) else {
+            return false;
+        };
+        list[..end]
+            .split(',')
+            .any(|representation| representation.trim() == "C")
+    })
+}
+
+/// Return the byte offset of the `)` that closes an already-open `(`.
+fn matching_close_paren(text: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Return `true` when source defines a `macro_rules!` macro.

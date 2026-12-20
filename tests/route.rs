@@ -1620,6 +1620,53 @@ fn task_phrase_does_not_match_across_a_full_stop() {
 }
 
 #[test]
+fn task_new_crate_phrase_selects_latest_edition() {
+    assert_task_selects("create a new crate", "M-LATEST-EDITION");
+}
+
+#[test]
+fn task_new_crate_without_create_does_not_select_latest_edition() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "try a new crate for JSON parsing",
+        "--json",
+    ]));
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        !selected_ids.contains(&"M-LATEST-EDITION"),
+        "selected: {selected_ids:?}"
+    );
+}
+
+#[test]
+fn task_spawn_a_task_phrase_selects_yield_points() {
+    assert_task_selects("spawn a task on tokio", "M-YIELD-POINTS");
+}
+
+#[test]
+fn task_method_or_a_function_phrase_selects_regular_fn() {
+    assert_task_selects("should this be a method or a function", "M-REGULAR-FN");
+}
+
+#[test]
+fn task_phrase_does_not_match_across_a_spaced_dash_or_blank_line() {
+    for task in [
+        "spawn a worker thread\n- safe shutdown on drop",
+        "spawn a worker thread\n\nSafe shutdown on drop",
+        "worker thread - safe shutdown on drop",
+        "worker thread \u{2013} safe shutdown on drop",
+    ] {
+        let doc = json_doc(&run(&["route", "--task", task, "--json"]));
+        let selected_ids = ids(selected(&doc));
+        assert!(
+            !selected_ids.contains(&"M-TYPES-SEND"),
+            "task: {task:?}, selected: {selected_ids:?}"
+        );
+    }
+}
+
+#[test]
 fn task_phrase_terms_join_the_words_outside_a_named_id() {
     // M-LINT-OVERRIDE-EXPECT scores 177.0, so the first floor of 70.8 drops
     // M-TYPES-SEND at 59.35. Only the search of the other words selects it.

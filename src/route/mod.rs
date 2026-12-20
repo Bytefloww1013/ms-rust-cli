@@ -65,12 +65,14 @@ const TASK_MIN_SCORE: f64 = 6.0;
 /// keep their existing ranking and acceptance tests.
 ///
 /// Listing `new`, `function` and `task` keeps `"add a new subcommand"`,
-/// `"refactor this function"`, `"finish the task"` and `"run the task"` quiet,
-/// at the known cost of `M-LATEST-EDITION` for `"create a new crate"`,
-/// `M-REGULAR-FN` for `"should this be a method or a function"` and
-/// `M-YIELD-POINTS` for `"spawn a task on tokio"`, while `tasks` stays unlisted
-/// so `"spawn tasks on tokio"` and other async work still reach
-/// `M-YIELD-POINTS`.
+/// `"refactor this function"`, `"finish the task"` and `"run the task"` quiet.
+/// Some guidelines have one of these words as their key word. Entries in
+/// [`TASK_PHRASES`] bring them back for the wording of each entry:
+/// `M-LATEST-EDITION` for `"create a new crate"`, `M-YIELD-POINTS` for
+/// `"spawn a task on tokio"` and `M-REGULAR-FN` for `"should this be a method
+/// or a function"`. Other wordings, such as `"should this be a function or a
+/// method"`, still lose them. `tasks` stays unlisted, so `"spawn tasks on
+/// tokio"` and other async work still reach `M-YIELD-POINTS`.
 const TASK_STOP_WORDS: &[&str] = &[
     "about",
     "add",
@@ -251,9 +253,14 @@ struct TaskPhrase {
 /// is the right answer for nearly every task that contains the phrase, and
 /// route a few such tasks with `msrust route --task` before you add it.
 ///
+/// Give each phrase a word that [`TASK_STOP_WORDS`] does not list. That word
+/// stays in the query, so the query never shrinks to a lone term, which
+/// [`exact_id_matches`] would read as a guideline id.
+///
 /// Phrases match whole words without stemming. Plural forms such as
 /// `minimum supported rust versions` are left out on purpose, to keep the
-/// table small.
+/// table small. Other wordings of an entry, such as `spawn the task` or
+/// `function or a method`, are left out for the same reason.
 ///
 /// - `thread safe`, `thread safety` and `threadsafe`: Rust marks thread-safe
 ///   types with `Send`, and `M-TYPES-SEND` ("Types are Send") contains none
@@ -265,6 +272,25 @@ struct TaskPhrase {
 ///   phrase alone score `M-MACRO-VERSION-PIN` and `M-CRATES-IN-WORKSPACE`
 ///   above it. `supported` is a stop word, so the first phrase matches only on
 ///   the raw task.
+/// - `create a new crate`: `create` and `new` are stop words, so `crate`
+///   alone matches the crate layout guidelines and not `M-LATEST-EDITION`
+///   ("New crates target latest edition"). The term `edition` comes from its
+///   title. The phrase holds the verb because `new crate` alone would also
+///   match a dependency task such as `"pull in a new crate for logging"`,
+///   where the high score of `edition` would drop `M-LOG-NOT-PRINT` below the
+///   floor. Tasks without the verb, such as `"start a new crate"` and `"add a
+///   new crate to the workspace"`, route as if the entry did not exist. A
+///   compound such as `crate-level` or `crate_type` still matches, so
+///   `"create a new crate-level doc comment"` selects only this guideline.
+/// - `spawn a task`: `task` is a stop word, and `M-YIELD-POINTS` ("Long-running
+///   tasks should have yield points") shares no other word with `"spawn a task
+///   on tokio"`. The term `task` puts the stop word back for this phrase only.
+///   It scores high, so `M-ASYNC-STACK-SIZE` and `M-TYPES-SEND` can drop below
+///   the floor for tasks such as `"spawn a task on the runtime"`.
+/// - `method or a function`: `function` is a stop word. The term `regular`
+///   comes from the title of `M-REGULAR-FN` ("Prefer regular over associated
+///   functions"). The term `function` would also select `M-ASYNC-FN` and
+///   `M-ASYNC-STACK-SIZE`.
 const TASK_PHRASES: &[TaskPhrase] = &[
     TaskPhrase {
         phrase: "thread safe",
@@ -285,6 +311,18 @@ const TASK_PHRASES: &[TaskPhrase] = &[
     TaskPhrase {
         phrase: "minimum rust version",
         terms: &["msrv"],
+    },
+    TaskPhrase {
+        phrase: "create a new crate",
+        terms: &["edition"],
+    },
+    TaskPhrase {
+        phrase: "spawn a task",
+        terms: &["task"],
+    },
+    TaskPhrase {
+        phrase: "method or a function",
+        terms: &["regular"],
     },
 ];
 
@@ -581,15 +619,27 @@ fn filter_task_text(corpus: &Corpus, task: &str) -> String {
 ///
 /// A phrase matches when its words occur in order as whole words inside one
 /// clause of `task`. Case is ignored. Clauses end at every character that
-/// [`stays_in_clause`] rejects, such as `,`, `.` and `(`, so `thread, safe`
-/// does not match `thread safe`. Inside a clause, words split at every
-/// non-alphanumeric character, so `Thread-Safe` matches the phrase
+/// [`stays_in_clause`] rejects, such as `,`, `.`, `(`, a spaced dash and the
+/// line break before a blank line, so neither `thread, safe` nor
+/// `thread - safe` matches `thread safe`. Inside a clause, words split at
+/// every non-alphanumeric character, so `Thread-Safe` matches the phrase
 /// `thread safe`, and the text `thread safety` does not. Returns `query`
 /// unchanged when no phrase matches.
 fn add_phrase_terms(task: &str, mut query: String) -> String {
-    let lowered = task.to_lowercase();
-    let clauses: Vec<Vec<&str>> = lowered
-        .split(|ch: char| !stays_in_clause(ch))
+    let lowered: Vec<char> = task.to_lowercase().chars().collect();
+    let marked: String = lowered
+        .iter()
+        .enumerate()
+        .map(|(index, &ch)| {
+            if stays_in_clause(&lowered, index) {
+                ch
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    let clauses: Vec<Vec<&str>> = marked
+        .split('.')
         .map(|clause| {
             clause
                 .split(|ch: char| !ch.is_alphanumeric())
@@ -615,15 +665,33 @@ fn add_phrase_terms(task: &str, mut query: String) -> String {
     query
 }
 
-/// Return `true` when `ch` can sit inside one clause of task text.
+/// Return `true` when the character at `index` of `chars` can sit inside one
+/// clause of task text.
 ///
-/// Letters, digits, whitespace, `_` and the hyphens `-`, U+2010 and U+2011 and
-/// the en dash U+2013 join words. Every other character, such as `,`, `.`,
-/// `;` or a bracket, ends the clause.
-fn stays_in_clause(ch: char) -> bool {
-    ch.is_alphanumeric()
-        || ch.is_whitespace()
-        || matches!(ch, '_' | '-' | '\u{2010}' | '\u{2011}' | '\u{2013}')
+/// Letters, digits, `_` and whitespace join words, so a tab, an NBSP and a
+/// single line break do too. A line break that starts a line holding only
+/// whitespace ends the clause. The hyphens `-`, U+2010 and U+2011 and the en
+/// dash U+2013 join words only with a letter or digit on both sides, so
+/// `thread-safe` stays one clause and `thread - safe` does not. A hyphen
+/// before a line break, as in `thread-\nsafe`, and a double hyphen, as in
+/// `thread--safe`, end the clause too. Every other character, such as `,`,
+/// `.`, `;` or a bracket, ends the clause.
+fn stays_in_clause(chars: &[char], index: usize) -> bool {
+    let ch = chars[index];
+    let after = &chars[index + 1..];
+    match ch {
+        '\n' => !after
+            .iter()
+            .take_while(|next| next.is_whitespace())
+            .any(|&next| next == '\n'),
+        '-' | '\u{2010}' | '\u{2011}' | '\u{2013}' => {
+            index
+                .checked_sub(1)
+                .is_some_and(|before| chars[before].is_alphanumeric())
+                && after.first().is_some_and(|next| next.is_alphanumeric())
+        }
+        _ => ch.is_alphanumeric() || ch.is_whitespace() || ch == '_',
+    }
 }
 
 /// Read a file as UTF-8 text, naming the path on failure.
@@ -1472,7 +1540,7 @@ patched = { path = "patched" }
 
 #[cfg(test)]
 mod task_phrase_tests {
-    use super::{TASK_PHRASES, add_phrase_terms};
+    use super::{TASK_PHRASES, TASK_STOP_WORDS, add_phrase_terms};
     use crate::corpus::corpus;
     use crate::search::{SearchOptions, search};
 
@@ -1506,6 +1574,20 @@ mod task_phrase_tests {
     }
 
     #[test]
+    fn every_task_phrase_keeps_a_word_outside_the_stop_list() {
+        for entry in TASK_PHRASES {
+            assert!(
+                entry
+                    .phrase
+                    .split(' ')
+                    .any(|word| !TASK_STOP_WORDS.contains(&word)),
+                "phrase {:?} would leave a lone term in the query",
+                entry.phrase
+            );
+        }
+    }
+
+    #[test]
     fn phrases_match_whole_words_inside_one_clause() {
         assert_eq!(
             add_phrase_terms("make it Thread-Safe!", "make".to_owned()),
@@ -1516,6 +1598,11 @@ mod task_phrase_tests {
             ("(thread safe)", "send"),
             (".thread safe.", "send"),
             ("thread_safe", "send"),
+            ("thread-safe", "send"),
+            ("thread\tsafe", "send"),
+            ("thread\nsafe", "send"),
+            ("thread\r\nsafe", "send"),
+            ("thread\u{a0}safe", "send"),
             ("thread\t\nsafe", "send"),
             ("thread\u{2010}safe", "send"),
             ("thread\u{2011}safe", "send"),
@@ -1537,6 +1624,16 @@ mod task_phrase_tests {
             "safe thread",
             "thread, safe",
             "thread. Safety first",
+            "thread - safe",
+            "thread -safe",
+            "thread- safe",
+            "thread-\nsafe",
+            "thread--safe",
+            "thread \u{2013} safe",
+            "thread\n- safe",
+            "thread\n\nsafe",
+            "thread\n \t\nsafe",
+            "thread\r\n\r\nsafe",
             "minimum supported rust versions",
         ] {
             assert_eq!(

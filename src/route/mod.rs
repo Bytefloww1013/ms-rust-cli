@@ -6,7 +6,7 @@ mod signals;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::corpus::Corpus;
 use crate::error::CliError;
@@ -460,6 +460,10 @@ fn is_in_tests_directory(path: &Path) -> bool {
 }
 
 /// Collect signals from a repository walk.
+///
+/// A root that holds a `Cargo.toml` reads it first and skips every nested
+/// package the manifest does not include. A root without a manifest keeps
+/// scanning every crate under it.
 fn scan_repo(root: &Path, state: &mut RepoSignals) -> Result<(), CliError> {
     let metadata = fs::metadata(root).map_err(|error| directory_error(root, error))?;
     if !metadata.is_dir() {
@@ -469,12 +473,18 @@ fn scan_repo(root: &Path, state: &mut RepoSignals) -> Result<(), CliError> {
         )));
     }
     let read_dir = fs::read_dir(root).map_err(|error| directory_error(root, error))?;
-    walk_entries(root, read_dir, state);
+    let manifest = scan_root_manifest(root, state);
+    walk_entries(root, read_dir, &manifest, state);
     Ok(())
 }
 
 /// Walk entries from one open repository directory in deterministic name order.
-fn walk_entries(dir: &Path, read_dir: fs::ReadDir, state: &mut RepoSignals) {
+fn walk_entries(
+    dir: &Path,
+    read_dir: fs::ReadDir,
+    manifest: &RootManifest,
+    state: &mut RepoSignals,
+) {
     let mut entries = Vec::new();
     for entry in read_dir {
         match entry {
@@ -507,12 +517,15 @@ fn walk_entries(dir: &Path, read_dir: fs::ReadDir, state: &mut RepoSignals) {
             if name == "target" || name.starts_with('.') {
                 continue;
             }
+            if skips_package(manifest, &path) {
+                continue;
+            }
             match fs::read_dir(&path) {
                 Ok(child_dir) => {
                     if name == "tests" {
                         state.signals.push(Signal::TestsDirectory);
                     }
-                    walk_entries(&path, child_dir, state);
+                    walk_entries(&path, child_dir, manifest, state);
                 }
                 Err(error) => {
                     state
@@ -521,6 +534,9 @@ fn walk_entries(dir: &Path, read_dir: fs::ReadDir, state: &mut RepoSignals) {
                 }
             }
         } else if file_type.is_file() {
+            if is_root_manifest(manifest, &path) {
+                continue;
+            }
             scan_file(&path, &name, metadata.len(), state);
         }
     }
@@ -565,6 +581,431 @@ fn read_repo_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
             None
         }
     }
+}
+
+/// Root `Cargo.toml` facts read before the repository walk.
+#[derive(Debug, Default)]
+struct RootManifest {
+    /// Normalized path of the root manifest, when the root holds one.
+    path: Option<PathBuf>,
+    /// Packages the root manifest includes; `None` when the root has no manifest.
+    scope: Option<RepoScope>,
+}
+
+/// Read the root manifest and record the packages it includes.
+///
+/// A root manifest that cannot be read still counts as present, so the walk
+/// skips nested packages that it cannot prove are included.
+fn scan_root_manifest(root: &Path, state: &mut RepoSignals) -> RootManifest {
+    let path = root.join("Cargo.toml");
+    if !is_regular_file(&path) {
+        return RootManifest::default();
+    }
+    let path = normalize_path(&path);
+    let Some(text) = root_manifest_text(&path, &mut state.warnings) else {
+        return RootManifest {
+            path: Some(path),
+            scope: Some(RepoScope::empty(root)),
+        };
+    };
+    let manifest = signals::parse_manifest(&text);
+    state
+        .signals
+        .extend(package_target_signals(&manifest, path.parent()));
+    state.signals.extend(manifest.signals);
+    RootManifest {
+        path: Some(path),
+        scope: Some(RepoScope::parse(&text, root)),
+    }
+}
+
+/// Read the root manifest text, recording a warning when it is unreadable.
+fn root_manifest_text(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+    let size = fs::symlink_metadata(path).ok()?.len();
+    if size > MAX_FILE_BYTES {
+        return None;
+    }
+    read_repo_file(path, warnings)
+}
+
+/// Return `true` when `path` is the root manifest that the walk already read.
+fn is_root_manifest(manifest: &RootManifest, path: &Path) -> bool {
+    manifest
+        .path
+        .as_ref()
+        .is_some_and(|root| normalize_path(path) == *root)
+}
+
+/// Return `true` when `dir` holds a package that the root manifest excludes.
+fn skips_package(manifest: &RootManifest, dir: &Path) -> bool {
+    let Some(scope) = &manifest.scope else {
+        return false;
+    };
+    is_regular_file(&dir.join("Cargo.toml")) && !scope.includes(dir)
+}
+
+/// Packages that the root manifest includes in the repository.
+#[derive(Debug)]
+struct RepoScope {
+    /// Normalized directory that holds the root manifest.
+    root: PathBuf,
+    /// `[workspace] members` glob patterns, relative to `root`.
+    members: Vec<String>,
+    /// `[workspace] exclude` glob patterns, relative to `root`.
+    exclude: Vec<String>,
+    /// Normalized directories named by `path = "..."` entries.
+    paths: Vec<PathBuf>,
+}
+
+impl RepoScope {
+    /// Build a scope that includes no nested package.
+    fn empty(root: &Path) -> Self {
+        Self {
+            root: normalize_path(root),
+            members: Vec::new(),
+            exclude: Vec::new(),
+            paths: Vec::new(),
+        }
+    }
+
+    /// Read the scope from root manifest `text`.
+    fn parse(text: &str, root: &Path) -> Self {
+        let facts = ManifestScope::parse(text);
+        let root = normalize_path(root);
+        Self {
+            members: facts
+                .members
+                .iter()
+                .map(|pattern| normalize_glob(pattern))
+                .collect(),
+            exclude: facts
+                .exclude
+                .iter()
+                .map(|pattern| normalize_glob(pattern))
+                .collect(),
+            paths: facts
+                .paths
+                .iter()
+                .map(|path| normalize_path(&root.join(path)))
+                .collect(),
+            root,
+        }
+    }
+
+    /// Return `true` when the root manifest includes the package in `dir`.
+    ///
+    /// A workspace member must match a `members` pattern and no `exclude`
+    /// pattern. A path dependency counts as included on its own.
+    fn includes(&self, dir: &Path) -> bool {
+        let dir = normalize_path(dir);
+        if self.paths.contains(&dir) {
+            return true;
+        }
+        let Some(relative) = relative_path(&self.root, &dir) else {
+            return false;
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let excluded = self
+            .exclude
+            .iter()
+            .any(|pattern| glob_matches(pattern, &relative));
+        !excluded
+            && self
+                .members
+                .iter()
+                .any(|pattern| glob_matches(pattern, &relative))
+    }
+}
+
+/// `[workspace]` lists and `path` entries read from a root manifest.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ManifestScope {
+    /// `members` entries.
+    members: Vec<String>,
+    /// `exclude` entries.
+    exclude: Vec<String>,
+    /// Every `path = "..."` value.
+    paths: Vec<String>,
+}
+
+impl ManifestScope {
+    /// Parse the subset of TOML that the repository walk needs.
+    ///
+    /// Reads `[workspace]` table keys and every `path` value, including the
+    /// ones inside an inline table such as `helper = { path = "helper" }`.
+    fn parse(text: &str) -> Self {
+        let mut scope = Self::default();
+        let mut table = String::new();
+        let mut lines = text.lines();
+        while let Some(raw) = lines.next() {
+            let line = strip_comment(raw).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(header) = table_header(line) {
+                table = header;
+                continue;
+            }
+            let Some((key, value)) = split_assignment(line) else {
+                continue;
+            };
+            let key = key.trim();
+            let mut value = value.trim().to_owned();
+            if value.starts_with('[') {
+                while !brackets_balanced(&value) {
+                    let Some(next) = lines.next() else {
+                        break;
+                    };
+                    value.push(' ');
+                    value.push_str(strip_comment(next).trim());
+                }
+            }
+            if table == "workspace" {
+                if key == "members" {
+                    scope.members.extend(quoted_strings(&value));
+                } else if key == "exclude" {
+                    scope.exclude.extend(quoted_strings(&value));
+                }
+            }
+            collect_path_values(key, &value, &mut scope.paths);
+        }
+        scope
+    }
+}
+
+/// Return the table name when `line` is a `[table]` or `[[table]]` header.
+fn table_header(line: &str) -> Option<String> {
+    let inner = line.strip_prefix('[')?.strip_suffix(']')?;
+    Some(
+        inner
+            .trim_matches(|ch| ch == '[' || ch == ']')
+            .trim()
+            .to_owned(),
+    )
+}
+
+/// Remove a trailing comment from one manifest line.
+fn strip_comment(line: &str) -> &str {
+    let end = find_unquoted(line, '#').unwrap_or(line.len());
+    &line[..end]
+}
+
+/// Split one manifest line at the first `=` outside a string.
+fn split_assignment(line: &str) -> Option<(&str, &str)> {
+    let index = find_unquoted(line, '=')?;
+    Some((&line[..index], &line[index + 1..]))
+}
+
+/// Return the byte index of the first `needle` outside a quoted string.
+fn find_unquoted(text: &str, needle: char) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && active == '"' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == needle {
+            return Some(index);
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        }
+    }
+    None
+}
+
+/// Split `text` at every `separator` outside a quoted string.
+fn split_unquoted(text: &str, separator: char) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while let Some(index) = find_unquoted(rest, separator) {
+        pieces.push(&rest[..index]);
+        rest = &rest[index + separator.len_utf8()..];
+    }
+    pieces.push(rest);
+    pieces
+}
+
+/// Return `true` when every `[` in `value` closes before the end.
+fn brackets_balanced(value: &str) -> bool {
+    let mut depth = 0_usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in value.chars() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && active == '"' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// Collect every quoted string in `value`.
+fn quoted_strings(value: &str) -> Vec<String> {
+    let mut strings = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find(['"', '\'']) {
+        let quote = rest[start..].chars().next().expect("quote character");
+        let after = &rest[start + quote.len_utf8()..];
+        let Some(end) = closing_quote(after, quote) else {
+            break;
+        };
+        strings.push(after[..end].to_owned());
+        rest = &after[end + quote.len_utf8()..];
+    }
+    strings
+}
+
+/// Return the byte index of the quote that closes a string at the front.
+fn closing_quote(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quote == '"' {
+            escaped = true;
+        } else if ch == quote {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Record `path` entries from a key/value line, including inline tables.
+fn collect_path_values(key: &str, value: &str, paths: &mut Vec<String>) {
+    let key = key.trim_matches(['"', '\'']);
+    if key == "path" {
+        if value.starts_with(['"', '\''])
+            && let Some(path) = quoted_strings(value).first()
+        {
+            paths.push(path.clone());
+        }
+        return;
+    }
+    if value.starts_with('{') {
+        let inner = value.trim_start_matches('{').trim_end_matches('}');
+        for entry in split_unquoted(inner, ',') {
+            if let Some((entry_key, entry_value)) = split_assignment(entry) {
+                collect_path_values(entry_key.trim(), entry_value.trim(), paths);
+            }
+        }
+    }
+}
+
+/// Remove `.` and `..` components from `path` without touching the file system.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() && !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Normalize a manifest glob pattern to `/`-separated form.
+fn normalize_glob(pattern: &str) -> String {
+    normalize_path(Path::new(pattern))
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Return `dir` relative to `root` when `dir` is inside it.
+fn relative_path(root: &Path, dir: &Path) -> Option<PathBuf> {
+    let root_components: Vec<Component> = root.components().collect();
+    let dir_components: Vec<Component> = dir.components().collect();
+    let remainder = dir_components.strip_prefix(root_components.as_slice())?;
+    let mut relative = PathBuf::new();
+    for component in remainder {
+        relative.push(component.as_os_str());
+    }
+    Some(relative)
+}
+
+/// Match a `/`-separated glob pattern against a `/`-separated relative path.
+///
+/// `*` and `?` match inside one path segment; a `**` segment matches any
+/// number of segments.
+fn glob_matches(pattern: &str, path: &str) -> bool {
+    let pattern: Vec<&str> = pattern
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let path: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match_segments(&pattern, &path)
+}
+
+/// Match path segments against pattern segments.
+fn match_segments(pattern: &[&str], path: &[&str]) -> bool {
+    let Some((segment, rest)) = pattern.split_first() else {
+        return path.is_empty();
+    };
+    if *segment == "**" {
+        return (0..=path.len()).any(|skip| match_segments(rest, &path[skip..]));
+    }
+    let Some((first, tail)) = path.split_first() else {
+        return false;
+    };
+    segment_matches(segment, first) && match_segments(rest, tail)
+}
+
+/// Match one path segment against a glob segment with `*` and `?` wildcards.
+fn segment_matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut pattern_index, mut text_index) = (0, 0);
+    let mut star = None;
+    let mut star_text = 0;
+    while text_index < text.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == '?' || pattern[pattern_index] == text[text_index])
+        {
+            pattern_index += 1;
+            text_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+            star = Some(pattern_index);
+            star_text = text_index;
+            pattern_index += 1;
+        } else if let Some(star_index) = star {
+            star_text += 1;
+            text_index = star_text;
+            pattern_index = star_index + 1;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 /// Return layout signals for a package manifest in `dir`.

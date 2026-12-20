@@ -622,6 +622,96 @@ fn workspace_fixture_expand_restores_guideline_expansion() {
 }
 
 #[test]
+fn repo_walk_skips_nested_package_outside_the_root_manifest() {
+    let repo = fixture("nested-package");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    assert_baseline(&doc);
+    assert_eq!(slugs(topics(&doc)), LIBRARY_TOPIC_SLUGS);
+    assert_empty(selected(&doc));
+}
+
+#[test]
+fn repo_walk_keeps_workspace_members_and_drops_excluded_or_unlisted_crates() {
+    let repo = fixture("workspace-globs");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    assert_baseline(&doc);
+    let topic_slugs = slugs(topics(&doc));
+    for expected in LIBRARY_TOPIC_SLUGS {
+        assert!(
+            topic_slugs.contains(expected),
+            "missing {expected} in {topic_slugs:?}"
+        );
+    }
+    assert!(
+        topic_slugs.contains(&"project-guidelines"),
+        "workspace manifest lost its project topic: {topic_slugs:?}"
+    );
+    assert!(
+        !topic_slugs.contains(&"application-guidelines"),
+        "excluded or unlisted crates leaked: {topic_slugs:?}"
+    );
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&"M-UNSAFE"),
+        "included workspace member was skipped: {selected_ids:?}"
+    );
+    assert!(
+        !selected_ids.contains(&"M-PANIC-IS-STOP"),
+        "excluded or unlisted crates leaked: {selected_ids:?}"
+    );
+}
+
+#[test]
+fn repo_walk_keeps_path_dependencies_of_the_root_manifest() {
+    let repo = fixture("path-dependency");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    assert_baseline(&doc);
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&"M-UNSAFE"),
+        "inline path dependency was skipped: {selected_ids:?}"
+    );
+    let topic_slugs = slugs(topics(&doc));
+    assert!(
+        topic_slugs.contains(&"ffi-guidelines"),
+        "table path dependency was skipped: {topic_slugs:?}"
+    );
+}
+
+#[test]
+fn repo_walk_without_root_manifest_scans_every_nested_crate() {
+    let repo = fixture("two-crates");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    assert_baseline(&doc);
+    let topic_slugs = slugs(topics(&doc));
+    for expected in LIBRARY_TOPIC_SLUGS {
+        assert!(
+            topic_slugs.contains(expected),
+            "missing {expected} in {topic_slugs:?}"
+        );
+    }
+    assert!(
+        topic_slugs.contains(&"application-guidelines"),
+        "binary crate was skipped: {topic_slugs:?}"
+    );
+}
+
+#[test]
+fn repo_walk_of_this_repository_skips_fixture_crates() {
+    let doc = json_doc(&run(&["route", "--repo", ".", "--json"]));
+    assert_baseline(&doc);
+    let topic_slugs = slugs(topics(&doc));
+    assert!(
+        !topic_slugs.contains(&"application-guidelines"),
+        "fixture binary crates leaked into the scan: {topic_slugs:?}"
+    );
+    assert!(
+        !topic_slugs.contains(&"project-guidelines"),
+        "fixture workspace leaked into the scan: {topic_slugs:?}"
+    );
+}
+
+#[test]
 fn task_text_routes_through_search_without_stop_word_noise() {
     let doc = json_doc(&run(&["route", "--task", "write a proc macro", "--json"]));
     assert_baseline(&doc);

@@ -171,7 +171,8 @@ fn quoted_literal_end(bytes: &[u8], open: usize) -> (usize, usize) {
 ///
 /// As in the Rust lexer, a quote starts a char literal when an escape follows
 /// it or when the character after next is a quote: `'a'` is a char and `'a` is
-/// a lifetime. A char literal never spans lines.
+/// a lifetime. After an escape, the search for the closing quote stops at the
+/// end of the line.
 fn char_literal_close(text: &str, open: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let close = if bytes.get(open + 1) == Some(&b'\\') {

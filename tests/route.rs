@@ -1281,6 +1281,23 @@ fn task_naming_an_id_also_selects_hits_for_its_other_words() {
 }
 
 #[test]
+fn task_id_after_a_non_ascii_letter_still_routes_the_other_words() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "\u{e9}M-STATIC-VERIFICATION for unsafe code",
+        "--json",
+    ]));
+    let selected_ids = ids(selected(&doc));
+    for expected in ["M-STATIC-VERIFICATION", "M-UNSAFE"] {
+        assert!(
+            selected_ids.contains(&expected),
+            "selected: {selected_ids:?}"
+        );
+    }
+}
+
+#[test]
 fn task_naming_an_id_does_not_lower_the_floor_for_other_hits() {
     let doc = json_doc(&run(&[
         "route",

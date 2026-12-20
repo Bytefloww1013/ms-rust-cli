@@ -13,7 +13,7 @@ use toml::{Table, Value};
 
 use crate::corpus::{Corpus, GuidelineId};
 use crate::error::CliError;
-use crate::search::{SearchOptions, exact_id_matches, matched_query_words, search};
+use crate::search::{SearchOptions, exact_id_matches, matched_query_words, search, trim_id_word};
 
 use rules::{RULES, Signal, Target};
 use signals::Manifest;
@@ -43,6 +43,9 @@ const TASK_SCORE_RATIO: f64 = 0.4;
 /// 0.41, so `0.4` would select `M-SHRINK-TO-FIT`. `0.5` sets the floor at 23.34
 /// and drops it. For `"static-verification for unsafe code"`, `0.5` still
 /// keeps `M-UNSAFE`, the top hit, and `M-UNSAFE-IMPLIES-UB` at 0.98 of it.
+/// The cost is some secondary hits that `0.4` keeps: for
+/// `"M-STATIC-VERIFICATION add logging to the http client"`, `0.5` drops
+/// `M-LOG-OVERHEAD` (0.49) and `M-LOG-NOT-PRINT` (0.42).
 const TASK_LEFTOVER_SCORE_RATIO: f64 = 0.5;
 
 /// Minimum absolute search score required to keep a task hit.
@@ -438,7 +441,11 @@ fn task_hit_reasons<'a>(
 /// Returns `None` when every word names one, and when no word does, because
 /// then the result would equal `query`. A word names a guideline only when
 /// [`Corpus::guideline`] resolves it, so `thread-safe` stays in the result even
-/// when `named` holds `M-THREAD-SAFE`, an id that the corpus lacks.
+/// when `named` holds `M-THREAD-SAFE`, an id that the corpus lacks. A bare
+/// word that resolves to a named id also leaves the result, so
+/// `"M-UNSAFE unsafe performance"` searches only `performance`. Words are
+/// trimmed as [`exact_id_matches`] trims them, so both agree on which words
+/// name an id.
 fn words_outside_named_ids(
     corpus: &Corpus,
     query: &str,
@@ -450,7 +457,7 @@ fn words_outside_named_ids(
         .copied()
         .filter(|word| {
             corpus
-                .guideline(trim_task_word(word))
+                .guideline(trim_id_word(word))
                 .is_none_or(|guideline| !named.contains(&guideline.id))
         })
         .collect();

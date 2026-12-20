@@ -362,7 +362,7 @@ fn exact_id_words(query: &str) -> Vec<&str> {
 }
 
 /// Trim non-id punctuation from both ends of a query word.
-fn trim_id_word(word: &str) -> &str {
+pub(crate) fn trim_id_word(word: &str) -> &str {
     word.trim_matches(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
 }
 

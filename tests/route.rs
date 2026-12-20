@@ -335,6 +335,36 @@ fn extern_abi_string_still_routes_to_ffi_topic() {
 }
 
 #[test]
+fn extern_abi_string_after_a_comment_or_line_break_routes_to_ffi_topic() {
+    let dir = TestDir::new("extern-abi-gap");
+    let cases = [
+        ("comment.rs", "extern /* abi */ \"C\" fn f() {}\n"),
+        ("line_break.rs", "extern\n\"C\" fn f() {}\n"),
+    ];
+    for (name, contents) in cases {
+        let file = dir.write(name, contents);
+        let doc = json_doc(&run(&["route", "--file", path_arg(&file), "--json"]));
+        assert_baseline(&doc);
+        assert_empty(selected(&doc));
+        assert_eq!(slugs(topics(&doc)), ["ffi-guidelines"], "case {name}");
+    }
+}
+
+#[test]
+fn static_lifetime_on_a_mut_reference_does_not_select_avoid_statics() {
+    let dir = TestDir::new("static-lifetime-ref");
+    let file = dir.write("reference.rs", "fn f(x: &'static mut u8) -> u8 { *x }\n");
+    let doc = json_doc(&run(&["route", "--file", path_arg(&file), "--json"]));
+    assert_baseline(&doc);
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
+
+    let file = dir.write("declaration.rs", "pub static mut X: u8 = 0;\n");
+    let doc = json_doc(&run(&["route", "--file", path_arg(&file), "--json"]));
+    assert_eq!(ids(selected(&doc)), ["M-AVOID-STATICS"]);
+}
+
+#[test]
 fn text_output_orders_sections_omits_empty_headings_and_prints_hint() {
     let file = fixture("unsafe.rs");
     let output = run(&["route", "--file", path_arg(&file)]);

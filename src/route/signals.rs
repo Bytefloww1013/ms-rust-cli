@@ -302,10 +302,17 @@ pub(crate) fn has_unsafe(text: &str) -> bool {
 
 /// Return `true` when source crosses an FFI boundary.
 pub(crate) fn has_ffi(text: &str) -> bool {
-    text.contains("extern \"C\"")
-        || text.contains("extern \"C-unwind\"")
-        || text.contains("no_mangle")
-        || has_repr_c(text)
+    has_c_abi_extern(text) || text.contains("no_mangle") || has_repr_c(text)
+}
+
+/// Return `true` when the `extern` keyword names the `"C"` or `"C-unwind"` ABI.
+///
+/// Whitespace, line breaks and blanked comments may sit between the keyword and the string.
+fn has_c_abi_extern(text: &str) -> bool {
+    keyword_spans(text, "extern").any(|span| {
+        let rest = text[span.end..].trim_start();
+        rest.starts_with("\"C\"") || rest.starts_with("\"C-unwind\"")
+    })
 }
 
 /// Return `true` when a closed `repr(...)` list names `C` at any top-level position.
@@ -376,7 +383,30 @@ pub(crate) fn has_panic(text: &str) -> bool {
 
 /// Return `true` when source uses static or thread-local state.
 pub(crate) fn has_statics(text: &str) -> bool {
-    text.contains("static mut") || text.contains("thread_local!") || text.contains("lazy_static!")
+    has_static_mut_item(text) || text.contains("thread_local!") || text.contains("lazy_static!")
+}
+
+/// Return `true` when the `static` keyword is followed by the `mut` keyword.
+///
+/// Whitespace, line breaks and blanked comments may sit between the two
+/// keywords. The lifetime `'static` does not count, so `&'static mut u8`
+/// declares no static.
+fn has_static_mut_item(text: &str) -> bool {
+    keyword_spans(text, "static").any(|span| {
+        let is_lifetime = span.start > 0 && text.as_bytes()[span.start - 1] == b'\'';
+        !is_lifetime && starts_with_keyword(text[span.end..].trim_start(), "mut")
+    })
+}
+
+/// Return the byte range of each occurrence of `keyword` in `text` that is a whole word.
+fn keyword_spans(text: &str, keyword: &str) -> impl Iterator<Item = Range<usize>> {
+    let bytes = text.as_bytes();
+    text.match_indices(keyword).filter_map(move |(start, _)| {
+        let end = start + keyword.len();
+        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let after_ok = bytes.get(end).is_none_or(|&byte| !is_ident_byte(byte));
+        (before_ok && after_ok).then_some(start..end)
+    })
 }
 
 /// Return `true` when source uses a test attribute.
@@ -526,6 +556,49 @@ mod tests {
             "lazy_static! { static ref NAME: String = String::new(); }"
         ));
         assert!(!has_statics("const LIMIT: usize = 4;"));
+    }
+
+    #[test]
+    fn static_mut_counts_only_as_a_static_item_declaration() {
+        for declared in [
+            "static mut X: u8 = 0;",
+            "pub static mut X: u8 = 0;",
+            "pub(crate) static mut X: u8 = 0;",
+            "#[used]\nstatic mut X: u8 = 0;",
+            "static\n    mut X: u8 = 0;",
+            "unsafe extern \"C\" { static mut errno: i32; }",
+            "fn name() -> &'static str { \"x\" }\nstatic mut X: u8 = 0;",
+        ] {
+            assert!(has_statics(declared), "declared: {declared:?}");
+        }
+        for not_declared in [
+            "fn f(x: &'static mut u8) -> u8 { *x }",
+            "fn f<'a>(x: &'a mut u8) {}",
+            "fn f(x: &mut u8) {}",
+            "fn f(x: *mut u8, y: *const u8) {}",
+            "fn f(x: *const &'static mut u8) {}",
+            "static X: &'static mut [u8] = &mut [];",
+            "struct Holder { slot: &'static mut u8 }",
+            "static mutex: Mutex<u8> = Mutex::new(0);",
+        ] {
+            assert!(!has_statics(not_declared), "not declared: {not_declared:?}");
+        }
+    }
+
+    #[test]
+    fn static_mut_counts_across_a_comment_but_not_after_a_static_lifetime() {
+        assert_eq!(
+            source_signals("static /* gap */ mut X: u8 = 0;"),
+            [Signal::Statics]
+        );
+        assert_eq!(
+            source_signals("static // gap\nmut X: u8 = 0;"),
+            [Signal::Statics]
+        );
+        assert_eq!(
+            source_signals("fn f(x: &'static /* gap */ mut u8) -> u8 { *x }"),
+            NONE
+        );
     }
 
     #[test]
@@ -701,6 +774,47 @@ mod tests {
         );
         assert_eq!(source_signals("let abi = \"extern \\\"C\\\"\";"), NONE);
         assert_eq!(source_signals("call!(my_extern \"C\");"), NONE);
+    }
+
+    #[test]
+    fn extern_abi_string_counts_across_whitespace_and_line_breaks() {
+        for ffi in [
+            "extern \"C\" fn f() {}",
+            "extern \"C-unwind\" fn f() {}",
+            "unsafe extern \"C\" { fn f(); }",
+            "extern  \"C\" fn f() {}",
+            "extern\t\"C-unwind\" fn f() {}",
+            "extern\n\"C\" fn f() {}",
+            "extern\r\n    \"C\" fn f() {}",
+            "extern crate a;\nextern\n\"C\" fn f() {}",
+        ] {
+            assert!(has_ffi(ffi), "ffi: {ffi:?}");
+        }
+        for not_ffi in [
+            "extern crate a;",
+            "my_extern \"C\"",
+            "extern_fn \"C\"",
+            "extern \"Rust\" fn f() {}",
+        ] {
+            assert!(!has_ffi(not_ffi), "not ffi: {not_ffi:?}");
+        }
+    }
+
+    #[test]
+    fn extern_abi_string_counts_after_a_comment() {
+        for text in [
+            "extern /* abi */ \"C\" fn f() {}",
+            "extern /* \"C\" */ \"C-unwind\" fn f() {}",
+            "extern // abi\n\"C\" fn f() {}",
+            "extern /* a */\n/* b */ \"C\" fn f() {}",
+        ] {
+            assert_eq!(source_signals(text), [Signal::Ffi], "text: {text:?}");
+        }
+        assert_eq!(
+            source_signals("pub unsafe extern /* abi */ \"C\" fn f() {}"),
+            [Signal::UnsafeCode, Signal::Ffi]
+        );
+        assert_eq!(source_signals("extern /* \"C\" */ crate a;"), NONE);
     }
 
     #[test]

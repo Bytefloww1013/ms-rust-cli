@@ -738,14 +738,16 @@ impl RepoScope {
             let dir = scope.resolve(member);
             if let Ok(relative) = dir.strip_prefix(&scope.root) {
                 match Pattern::new(&relative.to_string_lossy()) {
-                    Ok(pattern) => scope.members.push(pattern),
+                    Ok(pattern) => {
+                        scope.members.push(pattern);
+                        scope.member_dirs.push(dir);
+                    }
                     Err(error) => warnings.push(format!(
                         "skipped workspace member {member:?} in {}: {error}",
                         walk_root.join("Cargo.toml").display()
                     )),
                 }
             }
-            scope.member_dirs.push(dir);
         }
         for exclude in workspace_strings(workspace, "exclude") {
             let dir = scope.resolve(exclude);
@@ -1209,6 +1211,20 @@ patched = { path = "patched" }
         assert!(!includes(&scope, "crates/other"));
         assert!(includes(&scope, "vendor/helper"));
         assert!(!includes(&scope, "vendor/other"));
+    }
+
+    #[test]
+    fn members_outside_the_root_or_with_a_bad_glob_do_not_override_exclude() {
+        let (parent, _) =
+            scope("[workspace]\nmembers = [\"crates/*\", \"..\"]\nexclude = [\"crates/probe\"]\n");
+        assert!(!includes(&parent, "crates/probe"));
+        assert!(includes(&parent, "crates/other"));
+
+        let (bad_glob, _) = scope(
+            "[workspace]\nmembers = [\"crates/[a\", \"crates/*\"]\nexclude = [\"crates/[a\"]\n",
+        );
+        assert!(!includes(&bad_glob, "crates/[a"));
+        assert!(includes(&bad_glob, "crates/b"));
     }
 
     #[test]

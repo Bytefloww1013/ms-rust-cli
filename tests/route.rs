@@ -1255,6 +1255,32 @@ fn task_hyphenated_id_is_kept_without_echo_hits() {
 }
 
 #[test]
+fn task_naming_an_id_also_selects_hits_for_its_other_words() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "static-verification for unsafe code",
+        "--json",
+    ]));
+    let entries = selected(&doc);
+    let selected_ids = ids(entries);
+    for expected in ["M-STATIC-VERIFICATION", "M-UNSAFE"] {
+        assert!(
+            selected_ids.contains(&expected),
+            "selected: {selected_ids:?}"
+        );
+    }
+    assert!(
+        !selected_ids.contains(&"M-AVOID-STATICS"),
+        "selected: {selected_ids:?}"
+    );
+    assert_eq!(
+        reasons(find_entry(entries, "M-UNSAFE")),
+        ["task text matches: unsafe"]
+    );
+}
+
+#[test]
 fn task_naming_an_id_does_not_lower_the_floor_for_other_hits() {
     let doc = json_doc(&run(&[
         "route",
@@ -1293,6 +1319,37 @@ fn task_naming_ids_selects_exactly_those_ids() {
         expected.sort_unstable();
         assert_eq!(selected_ids, expected, "task: {task}");
     }
+}
+
+#[test]
+fn task_words_outside_a_named_id_add_no_second_reason() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "follow M-SERVICES-CLONE for the http client service",
+        "--json",
+    ]));
+    assert_eq!(
+        reasons(find_entry(selected(&doc), "M-SERVICES-CLONE")),
+        ["task text matches: follow m-services-clone service"]
+    );
+}
+
+#[test]
+fn task_hyphenated_word_that_names_no_guideline_keeps_one_floor() {
+    let doc = json_doc(&run(&["route", "--task", "proc-macro errors", "--json"]));
+    let mut selected_ids = ids(selected(&doc));
+    selected_ids.sort_unstable();
+    assert_eq!(
+        selected_ids,
+        [
+            "M-EXAMPLE-OVER-PROC",
+            "M-MACRO-MAIN-CRATE",
+            "M-MACRO-VERSION-PIN",
+            "M-PROC-IMPL",
+            "M-PROC-IMPLIED-ITEMS",
+        ]
+    );
 }
 
 #[test]

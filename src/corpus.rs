@@ -541,6 +541,8 @@ mod tests {
         assert!(fence.is_fenced(">    > ```rust"));
         assert!(fence.is_fenced(">    > let value = 1;"));
         assert!(fence.is_fenced(">    > ```"));
+        assert!(!fence.is_fenced(">    > after"));
         assert!(!fence.is_fenced("## After (M-AFTER) { #M-AFTER }"));
+        assert!(!fence.is_fenced(">     > ```rust"));
     }
 }

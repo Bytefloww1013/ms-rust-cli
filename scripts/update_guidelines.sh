@@ -46,7 +46,7 @@ esac
 TMP="$(mktemp)"
 STAGED_TEXT=""
 STAGED_HASH=""
-trap 'rm -f "$TMP" "$STAGED_TEXT" "$STAGED_HASH"' EXIT
+trap 'rm -f "$TMP" ${STAGED_TEXT:+"$STAGED_TEXT"} ${STAGED_HASH:+"$STAGED_HASH"}' EXIT
 
 if ! curl --fail --silent --show-error --location \
   --connect-timeout 15 --max-time 60 --output "$TMP" -- "$URL"; then

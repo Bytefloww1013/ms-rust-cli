@@ -119,8 +119,56 @@ pub(crate) fn has_ffi(text: &str) -> bool {
     text.contains("extern \"C\"")
         || text.contains("extern \"C-unwind\"")
         || text.contains("no_mangle")
-        || text.contains("repr(C)")
-        || text.contains("repr(C,")
+        || has_repr_c(text)
+}
+
+/// Return `true` when a closed `repr(...)` list names `C` at any top-level position.
+///
+/// One left-to-right pass keeps a stack with one entry per open `(`, so an
+/// unclosed `repr(` needs no rescan and a `C` inside a nested list does not count.
+fn has_repr_c(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut open: Vec<Option<ReprList>> = Vec::new();
+    for (index, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => open.push(opens_repr_list(bytes, index).then_some(ReprList {
+                item_start: index + 1,
+                names_c: false,
+            })),
+            b',' => {
+                if let Some(Some(list)) = open.last_mut() {
+                    list.names_c |= text[list.item_start..index].trim() == "C";
+                    list.item_start = index + 1;
+                }
+            }
+            b')' => {
+                if let Some(Some(list)) = open.pop()
+                    && (list.names_c || text[list.item_start..index].trim() == "C")
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// An open `repr(` list while [`has_repr_c`] scans.
+struct ReprList {
+    /// Byte offset where the current top-level item starts.
+    item_start: usize,
+    /// An earlier top-level item is exactly `C`.
+    names_c: bool,
+}
+
+/// Return `true` when the `(` at `paren` follows `repr` with no identifier byte before it.
+fn opens_repr_list(bytes: &[u8], paren: usize) -> bool {
+    const KEYWORD: &[u8] = b"repr";
+    let Some(start) = paren.checked_sub(KEYWORD.len()) else {
+        return false;
+    };
+    &bytes[start..paren] == KEYWORD && (start == 0 || !is_ident_byte(bytes[start - 1]))
 }
 
 /// Return `true` when source defines a `macro_rules!` macro.
@@ -226,6 +274,32 @@ mod tests {
         ));
         assert!(has_ffi("#[repr(C, u8)]\npub enum Tag { A, B }"));
         assert!(!has_ffi("#[repr(Rust)]\nstruct Hidden;"));
+        assert!(has_ffi("#[repr(u8, C)]\npub enum Tag { A, B }"));
+        assert!(has_ffi(
+            "#[repr(align(8), C)]\npub struct Aligned { a: u8 }"
+        ));
+    }
+
+    #[test]
+    fn detects_repr_c_in_multiline_list_and_after_unclosed_repr() {
+        assert!(has_ffi(
+            "#[repr(\n    u8,\n    C,\n)]\npub enum Tag { A, B }"
+        ));
+        assert!(has_ffi("// repr(\n#[repr(u8, C)]\npub enum Tag { A, B }"));
+        assert!(has_ffi(
+            "// repr( repr(\n#[repr(align(8), C)]\npub struct Aligned { a: u8 }"
+        ));
+        assert!(!has_ffi("#[repr(u8, C2)]\npub enum Tag { A, B }"));
+        assert!(!has_ffi("#[repr(C,"));
+        assert!(!has_ffi("// repr(\nenum Tag { A,\nC,\n}"));
+    }
+
+    #[test]
+    fn ignores_repr_inside_identifiers_and_c_inside_nested_lists() {
+        assert!(!has_ffi("// my_repr(u8, C)\nfn call() {}"));
+        assert!(!has_ffi("let value = Myrepr(C);"));
+        assert!(!has_ffi("#[repr(foo(a, C, b))]\nstruct Wrapped;"));
+        assert!(!has_ffi("#[repr(align(C), u8)]\nstruct Wrapped;"));
     }
 
     #[test]

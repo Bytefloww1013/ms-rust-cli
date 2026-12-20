@@ -218,13 +218,12 @@ fn create_temp_file(
             .open(&candidate)
         {
             Ok(mut file) => {
-                let result = file
-                    .write_all(content)
-                    .and_then(|()| file.flush())
-                    .and_then(|()| match permissions {
-                        Some(permissions) => file.set_permissions(permissions.clone()),
-                        None => Ok(()),
-                    });
+                let result = match permissions {
+                    Some(permissions) => file.set_permissions(permissions.clone()),
+                    None => Ok(()),
+                }
+                .and_then(|()| file.write_all(content))
+                .and_then(|()| file.flush());
                 if let Err(error) = result {
                     drop(file);
                     let _ignored = fs::remove_file(&candidate);

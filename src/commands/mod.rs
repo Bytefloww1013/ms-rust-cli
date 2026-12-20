@@ -64,12 +64,10 @@ pub(crate) fn topic_suggestions(corpus: &Corpus, query: &str) -> Vec<String> {
 
 fn rank_names(names: impl Iterator<Item = String>, query: &str) -> Vec<String> {
     let wanted = query.trim().to_lowercase();
-    let wanted_forms = name_forms(&wanted);
     let mut candidates: Vec<Candidate> = names
         .map(|name| {
             let lower = name.to_lowercase();
-            let forms = name_forms(&lower);
-            let (match_kind, distance) = best_match(&wanted_forms, &forms);
+            let (match_kind, distance) = best_match(&wanted, &lower);
             Candidate {
                 match_kind,
                 distance,
@@ -83,21 +81,18 @@ fn rank_names(names: impl Iterator<Item = String>, query: &str) -> Vec<String> {
 }
 
 /// Return the name plus its form without a trailing `-guidelines` suffix.
-fn name_forms(name: &str) -> Vec<&str> {
-    let mut forms = vec![name];
-    if let Some(stripped) = name.strip_suffix("-guidelines")
-        && !stripped.is_empty()
-    {
-        forms.push(stripped);
-    }
-    forms
+fn name_forms(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(name).chain(
+        name.strip_suffix("-guidelines")
+            .filter(|stripped| !stripped.is_empty()),
+    )
 }
 
 /// Find the best match kind and edit distance across query and name forms.
-fn best_match(wanted_forms: &[&str], candidate_forms: &[&str]) -> (MatchKind, usize) {
+fn best_match(wanted: &str, candidate: &str) -> (MatchKind, usize) {
     let mut best = (MatchKind::Distance, usize::MAX);
-    for wanted in wanted_forms {
-        for candidate in candidate_forms {
+    for wanted in name_forms(wanted) {
+        for candidate in name_forms(candidate) {
             let distance = edit_distance(wanted, candidate);
             let kind = if !wanted.is_empty() && candidate.starts_with(wanted) {
                 MatchKind::Prefix

@@ -99,7 +99,7 @@ fn plural_panics_has_the_same_first_hit_as_panic() {
     let singular = search(corpus(), "panic", &SearchOptions::default());
     assert_eq!(
         plural.first().map(|hit| hit.guideline.id.as_str()),
-        Some("M-PANIC-CONTINUATION")
+        Some("M-PANIC-ON-BUG")
     );
     assert_eq!(
         plural.first().map(|hit| hit.guideline.id.as_str()),
@@ -305,9 +305,33 @@ fn search_command_panics_and_panic_print_the_same_first_hit() {
     assert!(
         plural_first
             .as_deref()
-            .is_some_and(|line| line.starts_with("- `M-PANIC-CONTINUATION`")),
+            .is_some_and(|line| line.starts_with("- `M-PANIC-ON-BUG`")),
         "first line: {plural_first:?}"
     );
+}
+
+#[test]
+fn search_command_treats_alias_like_its_plural() {
+    let singular = run(&["search", "alias"]);
+    let plural = run(&["search", "aliases"]);
+    assert_eq!(singular.status.code(), Some(0));
+    assert_eq!(plural.status.code(), Some(0));
+    assert_eq!(stderr(&singular), "");
+    assert_eq!(stderr(&plural), "");
+    assert_ne!(stdout(&singular), "", "query alias matched nothing");
+    assert_eq!(stdout(&singular), stdout(&plural));
+}
+
+#[test]
+fn search_command_treats_panicking_like_panic() {
+    let base = run(&["search", "panic"]);
+    let gerund = run(&["search", "panicking"]);
+    assert_eq!(base.status.code(), Some(0));
+    assert_eq!(gerund.status.code(), Some(0));
+    assert_eq!(stderr(&base), "");
+    assert_eq!(stderr(&gerund), "");
+    assert_ne!(stdout(&base), "", "query panic matched nothing");
+    assert_eq!(stdout(&base), stdout(&gerund));
 }
 
 #[test]

@@ -198,6 +198,32 @@ fn unsafe_fixture_routes_to_unsafe_and_soundness_guidelines() {
 }
 
 #[test]
+fn repr_c_at_any_list_position_routes_to_ffi_topic() {
+    let dir = TestDir::new("repr-c");
+    let file = dir.write("repr.rs", "#[repr(u8, C)]\npub enum Tag { A, B }\n");
+    let doc = json_doc(&run(&["route", "--file", path_arg(&file), "--json"]));
+    assert_baseline(&doc);
+    assert_empty(selected(&doc));
+    assert_eq!(slugs(topics(&doc)), ["ffi-guidelines"]);
+}
+
+#[test]
+fn repr_inside_identifier_or_nested_list_does_not_route_to_ffi_topic() {
+    let dir = TestDir::new("repr-not-c");
+    let cases = [
+        ("identifier.rs", "// my_repr(u8, C)\nfn call() {}\n"),
+        ("nested.rs", "#[repr(foo(a, C, b))]\nstruct Wrapped;\n"),
+    ];
+    for (name, contents) in cases {
+        let file = dir.write(name, contents);
+        let doc = json_doc(&run(&["route", "--file", path_arg(&file), "--json"]));
+        assert_baseline(&doc);
+        assert_empty(selected(&doc));
+        assert_empty(topics(&doc));
+    }
+}
+
+#[test]
 fn text_output_orders_sections_omits_empty_headings_and_prints_hint() {
     let file = fixture("unsafe.rs");
     let output = run(&["route", "--file", path_arg(&file)]);

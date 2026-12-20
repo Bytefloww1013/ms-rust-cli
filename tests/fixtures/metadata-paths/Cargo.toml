@@ -1,0 +1,13 @@
+[package]
+name = "metadata-paths"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[package.metadata.demo]
+path = "probe"
+
+[workspace.metadata]
+fixture = { path = "probe" }

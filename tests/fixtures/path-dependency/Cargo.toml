@@ -1,0 +1,10 @@
+[package]
+name = "path-dependency-root"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+helper = { path = "helper" }
+
+[dependencies.sub-helper]
+path = "sub-helper"

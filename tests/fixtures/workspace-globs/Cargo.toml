@@ -1,0 +1,6 @@
+# Workspace members are crates directly under crates/.
+[workspace]
+members = [
+    "crates/*", # includes included and excluded
+]
+exclude = ["crates/excluded"]

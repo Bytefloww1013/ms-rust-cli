@@ -6,7 +6,10 @@ mod signals;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+use glob::{MatchOptions, Pattern};
+use toml::{Table, Value};
 
 use crate::corpus::Corpus;
 use crate::error::CliError;
@@ -460,6 +463,10 @@ fn is_in_tests_directory(path: &Path) -> bool {
 }
 
 /// Collect signals from a repository walk.
+///
+/// A root that holds a `Cargo.toml` reads it first and skips the files of
+/// every nested package the manifest does not include. A root without a
+/// manifest keeps scanning every crate under it.
 fn scan_repo(root: &Path, state: &mut RepoSignals) -> Result<(), CliError> {
     let metadata = fs::metadata(root).map_err(|error| directory_error(root, error))?;
     if !metadata.is_dir() {
@@ -469,12 +476,23 @@ fn scan_repo(root: &Path, state: &mut RepoSignals) -> Result<(), CliError> {
         )));
     }
     let read_dir = fs::read_dir(root).map_err(|error| directory_error(root, error))?;
-    walk_entries(root, read_dir, state);
+    let manifest = scan_root_manifest(root, state);
+    walk_entries(root, read_dir, true, manifest.as_ref(), state);
     Ok(())
 }
 
 /// Walk entries from one open repository directory in deterministic name order.
-fn walk_entries(dir: &Path, read_dir: fs::ReadDir, state: &mut RepoSignals) {
+///
+/// `included` tells whether the root manifest includes the package that owns
+/// `dir`. The walk reads files only in included packages, but it still
+/// descends through other packages to reach included packages nested in them.
+fn walk_entries(
+    dir: &Path,
+    read_dir: fs::ReadDir,
+    included: bool,
+    manifest: Option<&RootManifest>,
+    state: &mut RepoSignals,
+) {
     let mut entries = Vec::new();
     for entry in read_dir {
         match entry {
@@ -507,12 +525,13 @@ fn walk_entries(dir: &Path, read_dir: fs::ReadDir, state: &mut RepoSignals) {
             if name == "target" || name.starts_with('.') {
                 continue;
             }
+            let included = package_included(manifest, &path).unwrap_or(included);
             match fs::read_dir(&path) {
                 Ok(child_dir) => {
-                    if name == "tests" {
+                    if included && name == "tests" {
                         state.signals.push(Signal::TestsDirectory);
                     }
-                    walk_entries(&path, child_dir, state);
+                    walk_entries(&path, child_dir, included, manifest, state);
                 }
                 Err(error) => {
                     state
@@ -520,7 +539,10 @@ fn walk_entries(dir: &Path, read_dir: fs::ReadDir, state: &mut RepoSignals) {
                         .push(format!("skipped directory {}: {error}", path.display()));
                 }
             }
-        } else if file_type.is_file() {
+        } else if included && file_type.is_file() {
+            if manifest.is_some_and(|manifest| manifest.path == path) {
+                continue;
+            }
             scan_file(&path, &name, metadata.len(), state);
         }
     }
@@ -567,6 +589,272 @@ fn read_repo_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
     }
 }
 
+/// Root `Cargo.toml` read before the repository walk.
+#[derive(Debug)]
+struct RootManifest {
+    /// Path of the root manifest as the walk reaches it.
+    path: PathBuf,
+    /// Packages the root manifest includes.
+    scope: RepoScope,
+}
+
+/// Read the root manifest and record the packages it includes.
+///
+/// Returns `None` when the root holds no `Cargo.toml`. A root manifest that
+/// cannot be read or parsed still counts as present, so the walk skips nested
+/// packages that it cannot prove are included. A broken symlink counts as a
+/// manifest that cannot be read.
+fn scan_root_manifest(root: &Path, state: &mut RepoSignals) -> Option<RootManifest> {
+    let path = root.join("Cargo.toml");
+    let present = match fs::metadata(&path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(_) => fs::symlink_metadata(&path).is_ok(),
+    };
+    if !present {
+        return None;
+    }
+    let real_root = fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
+    let scope = match root_manifest_text(&path, &mut state.warnings) {
+        Some(text) => {
+            let manifest = signals::parse_manifest(&text);
+            state
+                .signals
+                .extend(package_target_signals(&manifest, Some(root)));
+            state.signals.extend(manifest.signals);
+            RepoScope::parse(&text, root, real_root, &mut state.warnings)
+        }
+        None => RepoScope::empty(root, real_root),
+    };
+    Some(RootManifest { path, scope })
+}
+
+/// Read the root manifest text, recording a warning when it cannot be read.
+fn root_manifest_text(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+    let text = fs::metadata(path).and_then(|metadata| {
+        if metadata.len() > MAX_FILE_BYTES {
+            Ok(None)
+        } else {
+            fs::read_to_string(path).map(Some)
+        }
+    });
+    match text {
+        Ok(Some(text)) => Some(text),
+        Ok(None) => {
+            warnings.push(format!(
+                "skipped nested packages: {} is larger than {MAX_FILE_BYTES} bytes",
+                path.display()
+            ));
+            None
+        }
+        Err(error) => {
+            warnings.push(format!(
+                "skipped nested packages: cannot read {}: {error}",
+                path.display()
+            ));
+            None
+        }
+    }
+}
+
+/// Return whether the root manifest includes the package in `dir`.
+///
+/// Returns `None` when `dir` holds no package or the root has no manifest, so
+/// `dir` belongs to the same package as its parent.
+fn package_included(manifest: Option<&RootManifest>, dir: &Path) -> Option<bool> {
+    let manifest = manifest?;
+    has_file(&dir.join("Cargo.toml")).then(|| manifest.scope.includes(dir))
+}
+
+/// Glob options for `[workspace] members`, as Cargo expands them.
+///
+/// Cargo matches one directory level per pattern segment, so `*` and `?`
+/// never match a `/`. `walk_entries` still skips dot-directories, so it never
+/// scans a `.hidden` crate even though `require_literal_leading_dot: false`
+/// lets `*` match its name.
+const MEMBER_GLOB: MatchOptions = MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
+/// Manifest tables whose entries are dependencies, in the package and in
+/// each `[target.<cfg>]` table.
+///
+/// The `_` spellings are the older names that Cargo still reads before the
+/// 2024 edition.
+const DEPENDENCY_TABLES: &[&str] = &[
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+];
+
+/// Packages that the root manifest includes in the repository.
+#[derive(Debug)]
+struct RepoScope {
+    /// Repository root as the walk reaches it.
+    walk_root: PathBuf,
+    /// `walk_root` with symlinks resolved; manifest paths resolve against it.
+    root: PathBuf,
+    /// `[workspace] members` globs, relative to `root`.
+    members: Vec<Pattern>,
+    /// `[workspace] members` entries as directories; a package inside one is
+    /// not excluded, as in Cargo.
+    member_dirs: Vec<PathBuf>,
+    /// `[workspace] exclude` directories; every package inside one is excluded.
+    exclude: Vec<PathBuf>,
+    /// Directories named by path dependencies, which are always included.
+    dependencies: Vec<PathBuf>,
+}
+
+impl RepoScope {
+    /// Build a scope that includes no nested package.
+    fn empty(walk_root: &Path, root: PathBuf) -> Self {
+        Self {
+            walk_root: walk_root.to_path_buf(),
+            root,
+            members: Vec::new(),
+            member_dirs: Vec::new(),
+            exclude: Vec::new(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    /// Read the scope from root manifest `text`.
+    ///
+    /// Reads `[workspace] members` and `exclude`, and the `path` of every
+    /// dependency in the dependency tables, `[target.<cfg>]` tables and
+    /// `[workspace.dependencies]`. Text that is not valid TOML, or a member
+    /// glob that does not parse, adds a warning.
+    fn parse(text: &str, walk_root: &Path, root: PathBuf, warnings: &mut Vec<String>) -> Self {
+        let mut scope = Self::empty(walk_root, root);
+        let manifest = match toml::from_str::<Table>(text) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                warnings.push(format!(
+                    "skipped nested packages: cannot parse {}: {}",
+                    walk_root.join("Cargo.toml").display(),
+                    error.message().replace('\n', " ")
+                ));
+                return scope;
+            }
+        };
+        let workspace = manifest.get("workspace").and_then(Value::as_table);
+        for member in workspace_strings(workspace, "members") {
+            let dir = scope.resolve(member);
+            if let Ok(relative) = dir.strip_prefix(&scope.root) {
+                match Pattern::new(&relative.to_string_lossy()) {
+                    Ok(pattern) => {
+                        scope.members.push(pattern);
+                        scope.member_dirs.push(dir);
+                    }
+                    Err(error) => warnings.push(format!(
+                        "skipped workspace member {member:?} in {}: {error}",
+                        walk_root.join("Cargo.toml").display()
+                    )),
+                }
+            }
+        }
+        for exclude in workspace_strings(workspace, "exclude") {
+            let dir = scope.resolve(exclude);
+            scope.exclude.push(dir);
+        }
+        for path in dependency_paths(&manifest) {
+            let dir = scope.resolve(path);
+            scope.dependencies.push(dir);
+        }
+        scope
+    }
+
+    /// Resolve a manifest path against the root directory.
+    fn resolve(&self, path: &str) -> PathBuf {
+        normalize_path(&self.root.join(path))
+    }
+
+    /// Return `true` when the root manifest includes the package in `dir`.
+    ///
+    /// `dir` is a path the walk reached from `walk_root`. A path dependency
+    /// is always included. A workspace member must match a `members` glob and
+    /// sit outside every `exclude` directory, unless a `members` entry names
+    /// it or a directory above it.
+    fn includes(&self, dir: &Path) -> bool {
+        let Ok(relative) = dir.strip_prefix(&self.walk_root) else {
+            return false;
+        };
+        let dir = self.root.join(relative);
+        if self.dependencies.contains(&dir) {
+            return true;
+        }
+        let excluded = self.exclude.iter().any(|exclude| dir.starts_with(exclude))
+            && !self
+                .member_dirs
+                .iter()
+                .any(|member| dir.starts_with(member));
+        !excluded
+            && self
+                .members
+                .iter()
+                .any(|pattern| pattern.matches_path_with(relative, MEMBER_GLOB))
+    }
+}
+
+/// Return the strings in the `key` array of the `[workspace]` table.
+fn workspace_strings<'a>(workspace: Option<&'a Table>, key: &str) -> impl Iterator<Item = &'a str> {
+    workspace
+        .and_then(|workspace| workspace.get(key))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+/// Return the `path` of every dependency that the manifest declares.
+fn dependency_paths(manifest: &Table) -> impl Iterator<Item = &str> {
+    let targets = manifest
+        .get("target")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flat_map(Table::values)
+        .filter_map(Value::as_table);
+    let workspace = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(Value::as_table);
+    std::iter::once(manifest)
+        .chain(targets)
+        .flat_map(|table| {
+            DEPENDENCY_TABLES
+                .iter()
+                .filter_map(|key| table.get(*key).and_then(Value::as_table))
+        })
+        .chain(workspace)
+        .flat_map(Table::values)
+        .filter_map(|dependency| dependency.get("path").and_then(Value::as_str))
+}
+
+/// Remove `.` and `..` components from `path` without touching the file system.
+///
+/// A `..` removes the component before it. A `..` at the start of a relative
+/// path stays, and a `..` right after the root is dropped.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => normalized.push(component.as_os_str()),
+            },
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
 /// Return layout signals for a package manifest in `dir`.
 fn package_target_signals(manifest: &Manifest, dir: Option<&Path>) -> Vec<Signal> {
     let is_package = manifest.has_package || manifest.has_lib_table || manifest.has_bin_table;
@@ -589,6 +877,11 @@ fn package_target_signals(manifest: &Manifest, dir: Option<&Path>) -> Vec<Signal
 /// Return `true` when `path` is a regular file and not a symlink.
 fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+/// Return `true` when `path` is a file, following symlinks.
+fn has_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Map an I/O failure on a directory to a path-naming error.
@@ -733,4 +1026,248 @@ struct RepoSignals {
     truncated: bool,
     /// One-line warnings for entries skipped during the walk.
     warnings: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{RepoScope, normalize_path};
+
+    /// Parse `text` as the manifest of a repository that the walk reaches as
+    /// `repo` and that resolves to `/work/repo`.
+    fn scope(text: &str) -> (RepoScope, Vec<String>) {
+        let mut warnings = Vec::new();
+        let scope = RepoScope::parse(
+            text,
+            Path::new("repo"),
+            PathBuf::from("/work/repo"),
+            &mut warnings,
+        );
+        (scope, warnings)
+    }
+
+    /// Return `true` when `scope` includes the package in `relative`.
+    fn includes(scope: &RepoScope, relative: &str) -> bool {
+        scope.includes(&Path::new("repo").join(relative))
+    }
+
+    #[test]
+    fn normalize_path_removes_dots_and_keeps_leading_parents() {
+        for (path, expected) in [
+            ("../../Cargo.toml", "../../Cargo.toml"),
+            ("sub/../helper", "helper"),
+            ("./a/./b", "a/b"),
+            ("a/../../b", "../b"),
+            ("/a/b/../c", "/a/c"),
+            ("/..", "/"),
+            ("/a/../../b", "/b"),
+        ] {
+            assert_eq!(
+                normalize_path(Path::new(path)),
+                PathBuf::from(expected),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_dependencies_come_only_from_dependency_tables() {
+        let (scope, warnings) = scope(
+            r#"
+[package]
+name = "root"
+
+[package.metadata.demo]
+path = "meta"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tool"
+path = "src/main.rs"
+
+[workspace.metadata]
+fixture = { path = "workspace-meta" }
+
+[dependencies]
+inline = { path = "inline" }
+dotted.path = "dotted"
+version-only = "1"
+nested = { version = "1", features = { path = "nested-feature" } }
+
+[dependencies.table]
+path = "table"
+
+[dev-dependencies]
+dev = { path = "dev" }
+
+[build-dependencies]
+build = { path = "build" }
+
+[target.'cfg(unix)'.dependencies]
+unix = { path = "unix" }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-dev = { path = "windows-dev" }
+
+[workspace.dependencies]
+shared = { path = "shared" }
+
+[patch.crates-io]
+patched = { path = "patched" }
+"#,
+        );
+        assert_eq!(warnings, Vec::<String>::new());
+        for dir in [
+            "inline",
+            "dotted",
+            "table",
+            "dev",
+            "build",
+            "unix",
+            "windows-dev",
+            "shared",
+        ] {
+            assert!(includes(&scope, dir), "{dir} should be included");
+        }
+        for dir in [
+            "meta",
+            "workspace-meta",
+            "src/lib.rs",
+            "src/main.rs",
+            "version-only",
+            "nested-feature",
+            "patched",
+        ] {
+            assert!(!includes(&scope, dir), "{dir} should be skipped");
+        }
+    }
+
+    #[test]
+    fn workspace_tables_in_strings_and_dotted_keys_follow_toml() {
+        let (quoted, _) = scope(
+            "[package]\nname = \"root\"\ndescription = \"\"\"\n[workspace]\nmembers = [\"vendor\"]\n\"\"\"\n",
+        );
+        assert!(!includes(&quoted, "vendor"));
+
+        let (dotted, _) = scope("workspace.members = [\"crates/*\"]\n");
+        assert!(includes(&dotted, "crates/a"));
+
+        let (multi_line, _) = scope(
+            "[workspace]\nmembers = [\n    \"crates/*\", # comment with ] and '\n    'tools/x',\n]\n",
+        );
+        assert!(includes(&multi_line, "crates/a"));
+        assert!(includes(&multi_line, "tools/x"));
+    }
+
+    #[test]
+    fn member_globs_match_one_directory_level_per_segment() {
+        let (scope, warnings) = scope(
+            "[workspace]\nmembers = [\"crates/*\", \"tools/[ab]?\", \"deep/**/leaf\", \"./dot/x\"]\n",
+        );
+        assert_eq!(warnings, Vec::<String>::new());
+        for dir in [
+            "crates/a",
+            "tools/a1",
+            "tools/bz",
+            "deep/leaf",
+            "deep/x/y/leaf",
+            "dot/x",
+        ] {
+            assert!(includes(&scope, dir), "{dir} should match");
+        }
+        for dir in [
+            "crates/a/b",
+            "crates",
+            "tools/c1",
+            "tools/a",
+            "deep/x/other",
+            "other/a",
+        ] {
+            assert!(!includes(&scope, dir), "{dir} should not match");
+        }
+    }
+
+    #[test]
+    fn exclude_skips_every_package_inside_the_directory() {
+        let (scope, _) = scope(
+            "[workspace]\nmembers = [\"crates/*\", \"crates/*/inner\"]\nexclude = [\"crates/excluded\"]\n",
+        );
+        assert!(includes(&scope, "crates/included"));
+        assert!(includes(&scope, "crates/included/inner"));
+        assert!(!includes(&scope, "crates/excluded"));
+        assert!(!includes(&scope, "crates/excluded/inner"));
+    }
+
+    #[test]
+    fn exclude_is_a_directory_not_a_glob() {
+        let (scope, _) =
+            scope("[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/ex*\"]\n");
+        assert!(includes(&scope, "crates/excluded"));
+    }
+
+    #[test]
+    fn member_directories_and_path_dependencies_override_exclude() {
+        let (scope, _) = scope(
+            "[workspace]\nmembers = [\"crates/*\", \"crates/kept\"]\nexclude = [\"crates\", \"vendor\"]\n\n\
+             [dependencies]\nhelper = { path = \"vendor/helper\" }\n",
+        );
+        assert!(includes(&scope, "crates/kept"));
+        assert!(!includes(&scope, "crates/other"));
+        assert!(includes(&scope, "vendor/helper"));
+        assert!(!includes(&scope, "vendor/other"));
+    }
+
+    #[test]
+    fn members_outside_the_root_or_with_a_bad_glob_do_not_override_exclude() {
+        let (parent, _) =
+            scope("[workspace]\nmembers = [\"crates/*\", \"..\"]\nexclude = [\"crates/probe\"]\n");
+        assert!(!includes(&parent, "crates/probe"));
+        assert!(includes(&parent, "crates/other"));
+
+        let (bad_glob, _) = scope(
+            "[workspace]\nmembers = [\"crates/[a\", \"crates/*\"]\nexclude = [\"crates/[a\"]\n",
+        );
+        assert!(!includes(&bad_glob, "crates/[a"));
+        assert!(includes(&bad_glob, "crates/b"));
+    }
+
+    #[test]
+    fn entries_resolve_against_the_real_root() {
+        let (scope, _) = scope(
+            "[workspace]\nmembers = [\"../../*\", \"../repo/crates/*\"]\n\n\
+             [dependencies]\nescape = { path = \"../../sub\" }\nback = { path = \"../repo/back\" }\n",
+        );
+        assert!(!includes(&scope, "sub"));
+        assert!(includes(&scope, "crates/a"));
+        assert!(includes(&scope, "back"));
+        assert!(!scope.includes(&Path::new("elsewhere").join("crates/a")));
+    }
+
+    #[test]
+    fn repeated_double_star_globs_fail_without_backtracking_forever() {
+        // A literal between the `**` segments stops `glob` from merging them,
+        // so each `**` can take any number of the `a` directories.
+        let pattern = ["**/a"; 12].join("/");
+        let (scope, _) = scope(&format!("[workspace]\nmembers = [\"{pattern}/x\"]\n"));
+        let deep = ["a"; 30].join("/");
+        assert!(!includes(&scope, &deep));
+        assert!(includes(&scope, &format!("{deep}/x")));
+    }
+
+    #[test]
+    fn invalid_toml_or_member_glob_adds_a_warning() {
+        let (scope_from_bad_toml, warnings) =
+            scope("[dependencies\nhelper = { path = \"helper\" }\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("repo/Cargo.toml"), "{warnings:?}");
+        assert!(!includes(&scope_from_bad_toml, "helper"));
+
+        let (bad_glob, warnings) = scope("[workspace]\nmembers = [\"crates/[a\", \"crates/b\"]\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("crates/[a"), "{warnings:?}");
+        assert!(includes(&bad_glob, "crates/b"));
+    }
 }

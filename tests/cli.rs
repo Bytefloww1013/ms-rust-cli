@@ -334,6 +334,17 @@ fn show_json_has_stable_fields() {
 }
 
 #[test]
+fn help_says_the_tool_is_unofficial() {
+    let output = run(&["--help"]);
+    assert!(output.status.success());
+    assert!(
+        stdout(&output)
+            .contains("Unofficial tool: Microsoft did not write it and does not endorse it."),
+        "help misses the unofficial notice"
+    );
+}
+
+#[test]
 fn help_states_what_each_command_returns_and_gives_example() {
     let cases: &[(&[&str], &str, &str)] = &[
         (

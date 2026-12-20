@@ -10,7 +10,7 @@ use clap::{ArgGroup, Args, ColorChoice, Parser, Subcommand};
     name = "msrust",
     version,
     about = "Print Microsoft Pragmatic Rust Guidelines as Markdown or JSON.",
-    after_help = "Example:\n  msrust show M-APP-ERROR",
+    after_help = "Example:\n  msrust show M-APP-ERROR\n\nUnofficial tool: Microsoft did not write it and does not endorse it.",
     arg_required_else_help = true,
     subcommand_required = true,
     color = ColorChoice::Never

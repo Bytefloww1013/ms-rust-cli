@@ -668,8 +668,10 @@ fn add_phrase_terms(task: &str, mut query: String) -> String {
 /// single line break do too. A line break that starts a line holding only
 /// whitespace ends the clause. The hyphens `-`, U+2010 and U+2011 and the en
 /// dash U+2013 join words only with a letter or digit on both sides, so
-/// `thread-safe` stays one clause and `thread - safe` does not. Every other
-/// character, such as `,`, `.`, `;` or a bracket, ends the clause.
+/// `thread-safe` stays one clause and `thread - safe` does not. A hyphen
+/// before a line break, as in `thread-\nsafe`, and a double hyphen, as in
+/// `thread--safe`, end the clause too. Every other character, such as `,`,
+/// `.`, `;` or a bracket, ends the clause.
 fn stays_in_clause(chars: &[char], index: usize) -> bool {
     let ch = chars[index];
     let after = &chars[index + 1..];
@@ -1607,6 +1609,8 @@ mod task_phrase_tests {
             "thread - safe",
             "thread -safe",
             "thread- safe",
+            "thread-\nsafe",
+            "thread--safe",
             "thread \u{2013} safe",
             "thread\n- safe",
             "thread\n\nsafe",

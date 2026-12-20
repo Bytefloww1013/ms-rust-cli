@@ -663,7 +663,9 @@ fn package_included(manifest: Option<&RootManifest>, dir: &Path) -> Option<bool>
 /// Glob options for `[workspace] members`, as Cargo expands them.
 ///
 /// Cargo matches one directory level per pattern segment, so `*` and `?`
-/// never match a `/`.
+/// never match a `/`. `walk_entries` still skips dot-directories, so it never
+/// scans a `.hidden` crate even though `require_literal_leading_dot: false`
+/// lets `*` match its name.
 const MEMBER_GLOB: MatchOptions = MatchOptions {
     case_sensitive: true,
     require_literal_separator: true,

@@ -1565,6 +1565,79 @@ fn task_hyphenated_word_that_names_no_guideline_keeps_one_floor() {
     );
 }
 
+fn assert_task_selects(task: &str, expected: &str) {
+    let doc = json_doc(&run(&["route", "--task", task, "--json"]));
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&expected),
+        "task: {task:?}, selected: {selected_ids:?}"
+    );
+}
+
+#[test]
+fn task_thread_safe_phrase_selects_types_send() {
+    assert_task_selects("make the struct thread safe", "M-TYPES-SEND");
+}
+
+#[test]
+fn task_thread_safety_phrase_selects_types_send() {
+    assert_task_selects("check thread safety", "M-TYPES-SEND");
+}
+
+#[test]
+fn task_minimum_supported_rust_version_phrase_selects_msrv() {
+    assert_task_selects("set the minimum supported rust version", "M-MSRV");
+}
+
+#[test]
+fn task_threadsafe_phrase_selects_types_send() {
+    assert_task_selects("make this threadsafe", "M-TYPES-SEND");
+}
+
+#[test]
+fn task_minimum_rust_version_phrase_selects_msrv() {
+    assert_task_selects("raise the minimum rust version", "M-MSRV");
+}
+
+#[test]
+fn task_phrase_matches_hyphenated_words_in_any_case() {
+    assert_task_selects("make it Thread-Safe", "M-TYPES-SEND");
+}
+
+#[test]
+fn task_phrase_does_not_match_across_a_full_stop() {
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "Add a worker thread. Safe shutdown on drop.",
+        "--json",
+    ]));
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        !selected_ids.contains(&"M-TYPES-SEND"),
+        "selected: {selected_ids:?}"
+    );
+}
+
+#[test]
+fn task_phrase_terms_join_the_words_outside_a_named_id() {
+    // M-LINT-OVERRIDE-EXPECT scores 177.0, so the first floor of 70.8 drops
+    // M-TYPES-SEND at 59.35. Only the search of the other words selects it.
+    let doc = json_doc(&run(&[
+        "route",
+        "--task",
+        "follow M-LINT-OVERRIDE-EXPECT and keep it thread safe",
+        "--json",
+    ]));
+    let selected_ids = ids(selected(&doc));
+    for expected in ["M-LINT-OVERRIDE-EXPECT", "M-TYPES-SEND"] {
+        assert!(
+            selected_ids.contains(&expected),
+            "selected: {selected_ids:?}"
+        );
+    }
+}
+
 #[test]
 fn task_matching_baseline_or_topic_guideline_keeps_entry_in_selected() {
     let doc = json_doc(&run(&["route", "--task", "magic values", "--json"]));

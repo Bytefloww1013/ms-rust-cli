@@ -1,0 +1,13 @@
+workspace.members = ["crates/*"]
+
+[package]
+name = "dotted-keys"
+version = "0.1.0"
+edition = "2024"
+description = """
+[workspace]
+members = ["vendor"]
+"""
+
+[dependencies]
+helper.path = "helper"

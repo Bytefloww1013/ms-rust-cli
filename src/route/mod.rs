@@ -8,6 +8,9 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use glob::{MatchOptions, Pattern};
+use toml::{Table, Value};
+
 use crate::corpus::Corpus;
 use crate::error::CliError;
 use crate::search::{SearchOptions, exact_id_matches, matched_query_words, search};
@@ -461,9 +464,9 @@ fn is_in_tests_directory(path: &Path) -> bool {
 
 /// Collect signals from a repository walk.
 ///
-/// A root that holds a `Cargo.toml` reads it first and skips every nested
-/// package the manifest does not include. A root without a manifest keeps
-/// scanning every crate under it.
+/// A root that holds a `Cargo.toml` reads it first and skips the files of
+/// every nested package the manifest does not include. A root without a
+/// manifest keeps scanning every crate under it.
 fn scan_repo(root: &Path, state: &mut RepoSignals) -> Result<(), CliError> {
     let metadata = fs::metadata(root).map_err(|error| directory_error(root, error))?;
     if !metadata.is_dir() {
@@ -474,15 +477,20 @@ fn scan_repo(root: &Path, state: &mut RepoSignals) -> Result<(), CliError> {
     }
     let read_dir = fs::read_dir(root).map_err(|error| directory_error(root, error))?;
     let manifest = scan_root_manifest(root, state);
-    walk_entries(root, read_dir, &manifest, state);
+    walk_entries(root, read_dir, true, manifest.as_ref(), state);
     Ok(())
 }
 
 /// Walk entries from one open repository directory in deterministic name order.
+///
+/// `included` tells whether the root manifest includes the package that owns
+/// `dir`. The walk reads files only in included packages, but it still
+/// descends through other packages to reach included packages nested in them.
 fn walk_entries(
     dir: &Path,
     read_dir: fs::ReadDir,
-    manifest: &RootManifest,
+    included: bool,
+    manifest: Option<&RootManifest>,
     state: &mut RepoSignals,
 ) {
     let mut entries = Vec::new();
@@ -517,15 +525,13 @@ fn walk_entries(
             if name == "target" || name.starts_with('.') {
                 continue;
             }
-            if skips_package(manifest, &path) {
-                continue;
-            }
+            let included = package_included(manifest, &path).unwrap_or(included);
             match fs::read_dir(&path) {
                 Ok(child_dir) => {
-                    if name == "tests" {
+                    if included && name == "tests" {
                         state.signals.push(Signal::TestsDirectory);
                     }
-                    walk_entries(&path, child_dir, manifest, state);
+                    walk_entries(&path, child_dir, included, manifest, state);
                 }
                 Err(error) => {
                     state
@@ -533,8 +539,8 @@ fn walk_entries(
                         .push(format!("skipped directory {}: {error}", path.display()));
                 }
             }
-        } else if file_type.is_file() {
-            if is_root_manifest(manifest, &path) {
+        } else if included && file_type.is_file() {
+            if manifest.is_some_and(|manifest| manifest.path == path) {
                 continue;
             }
             scan_file(&path, &name, metadata.len(), state);
@@ -583,429 +589,261 @@ fn read_repo_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
     }
 }
 
-/// Root `Cargo.toml` facts read before the repository walk.
-#[derive(Debug, Default)]
+/// Root `Cargo.toml` read before the repository walk.
+#[derive(Debug)]
 struct RootManifest {
-    /// Normalized path of the root manifest, when the root holds one.
-    path: Option<PathBuf>,
-    /// Packages the root manifest includes; `None` when the root has no manifest.
-    scope: Option<RepoScope>,
+    /// Path of the root manifest as the walk reaches it.
+    path: PathBuf,
+    /// Packages the root manifest includes.
+    scope: RepoScope,
 }
 
 /// Read the root manifest and record the packages it includes.
 ///
-/// A root manifest that cannot be read still counts as present, so the walk
-/// skips nested packages that it cannot prove are included.
-fn scan_root_manifest(root: &Path, state: &mut RepoSignals) -> RootManifest {
+/// Returns `None` when the root holds no `Cargo.toml`. A root manifest that
+/// cannot be read or parsed still counts as present, so the walk skips nested
+/// packages that it cannot prove are included.
+fn scan_root_manifest(root: &Path, state: &mut RepoSignals) -> Option<RootManifest> {
     let path = root.join("Cargo.toml");
-    if !is_regular_file(&path) {
-        return RootManifest::default();
-    }
-    let path = normalize_path(&path);
-    let Some(text) = root_manifest_text(&path, &mut state.warnings) else {
-        return RootManifest {
-            path: Some(path),
-            scope: Some(RepoScope::empty(root)),
-        };
-    };
-    let manifest = signals::parse_manifest(&text);
-    state
-        .signals
-        .extend(package_target_signals(&manifest, path.parent()));
-    state.signals.extend(manifest.signals);
-    RootManifest {
-        path: Some(path),
-        scope: Some(RepoScope::parse(&text, root)),
-    }
-}
-
-/// Read the root manifest text, recording a warning when it is unreadable.
-fn root_manifest_text(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
-    let size = fs::symlink_metadata(path).ok()?.len();
-    if size > MAX_FILE_BYTES {
+    if !has_file(&path) {
         return None;
     }
-    read_repo_file(path, warnings)
-}
-
-/// Return `true` when `path` is the root manifest that the walk already read.
-fn is_root_manifest(manifest: &RootManifest, path: &Path) -> bool {
-    manifest
-        .path
-        .as_ref()
-        .is_some_and(|root| normalize_path(path) == *root)
-}
-
-/// Return `true` when `dir` holds a package that the root manifest excludes.
-fn skips_package(manifest: &RootManifest, dir: &Path) -> bool {
-    let Some(scope) = &manifest.scope else {
-        return false;
+    let real_root = fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
+    let scope = match root_manifest_text(&path, &mut state.warnings) {
+        Some(text) => {
+            let manifest = signals::parse_manifest(&text);
+            state
+                .signals
+                .extend(package_target_signals(&manifest, Some(root)));
+            state.signals.extend(manifest.signals);
+            RepoScope::parse(&text, root, real_root, &mut state.warnings)
+        }
+        None => RepoScope::empty(root, real_root),
     };
-    is_regular_file(&dir.join("Cargo.toml")) && !scope.includes(dir)
+    Some(RootManifest { path, scope })
 }
+
+/// Read the root manifest text, recording a warning when it cannot be read.
+fn root_manifest_text(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+    let text = fs::metadata(path).and_then(|metadata| {
+        if metadata.len() > MAX_FILE_BYTES {
+            Ok(None)
+        } else {
+            fs::read_to_string(path).map(Some)
+        }
+    });
+    match text {
+        Ok(Some(text)) => Some(text),
+        Ok(None) => {
+            warnings.push(format!(
+                "skipped nested packages: {} is larger than {MAX_FILE_BYTES} bytes",
+                path.display()
+            ));
+            None
+        }
+        Err(error) => {
+            warnings.push(format!(
+                "skipped nested packages: cannot read {}: {error}",
+                path.display()
+            ));
+            None
+        }
+    }
+}
+
+/// Return whether the root manifest includes the package in `dir`.
+///
+/// Returns `None` when `dir` holds no package or the root has no manifest, so
+/// `dir` belongs to the same package as its parent.
+fn package_included(manifest: Option<&RootManifest>, dir: &Path) -> Option<bool> {
+    let manifest = manifest?;
+    has_file(&dir.join("Cargo.toml")).then(|| manifest.scope.includes(dir))
+}
+
+/// Glob options for `[workspace] members`, as Cargo expands them.
+///
+/// Cargo matches one directory level per pattern segment, so `*` and `?`
+/// never match a `/`.
+const MEMBER_GLOB: MatchOptions = MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
+/// Manifest tables whose entries are dependencies, in the package and in
+/// each `[target.<cfg>]` table.
+///
+/// The `_` spellings are the older names that Cargo still reads before the
+/// 2024 edition.
+const DEPENDENCY_TABLES: &[&str] = &[
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+];
 
 /// Packages that the root manifest includes in the repository.
 #[derive(Debug)]
 struct RepoScope {
-    /// Normalized directory that holds the root manifest.
+    /// Repository root as the walk reaches it.
+    walk_root: PathBuf,
+    /// `walk_root` with symlinks resolved; manifest paths resolve against it.
     root: PathBuf,
-    /// `[workspace] members` glob patterns, relative to `root`.
-    members: Vec<String>,
-    /// `[workspace] exclude` glob patterns, relative to `root`.
-    exclude: Vec<String>,
-    /// Normalized directories named by `path = "..."` entries.
-    paths: Vec<PathBuf>,
+    /// `[workspace] members` globs, relative to `root`.
+    members: Vec<Pattern>,
+    /// `[workspace] members` entries as directories; a package inside one is
+    /// not excluded, as in Cargo.
+    member_dirs: Vec<PathBuf>,
+    /// `[workspace] exclude` directories; every package inside one is excluded.
+    exclude: Vec<PathBuf>,
+    /// Directories named by path dependencies, which are always included.
+    dependencies: Vec<PathBuf>,
 }
 
 impl RepoScope {
     /// Build a scope that includes no nested package.
-    fn empty(root: &Path) -> Self {
+    fn empty(walk_root: &Path, root: PathBuf) -> Self {
         Self {
-            root: normalize_path(root),
+            walk_root: walk_root.to_path_buf(),
+            root,
             members: Vec::new(),
+            member_dirs: Vec::new(),
             exclude: Vec::new(),
-            paths: Vec::new(),
+            dependencies: Vec::new(),
         }
     }
 
     /// Read the scope from root manifest `text`.
-    fn parse(text: &str, root: &Path) -> Self {
-        let facts = ManifestScope::parse(text);
-        let root = normalize_path(root);
-        Self {
-            members: facts
-                .members
-                .iter()
-                .map(|pattern| normalize_glob(pattern))
-                .collect(),
-            exclude: facts
-                .exclude
-                .iter()
-                .map(|pattern| normalize_glob(pattern))
-                .collect(),
-            paths: facts
-                .paths
-                .iter()
-                .map(|path| normalize_path(&root.join(path)))
-                .collect(),
-            root,
+    ///
+    /// Reads `[workspace] members` and `exclude`, and the `path` of every
+    /// dependency in the dependency tables, `[target.<cfg>]` tables and
+    /// `[workspace.dependencies]`. Text that is not valid TOML, or a member
+    /// glob that does not parse, adds a warning.
+    fn parse(text: &str, walk_root: &Path, root: PathBuf, warnings: &mut Vec<String>) -> Self {
+        let mut scope = Self::empty(walk_root, root);
+        let manifest = match toml::from_str::<Table>(text) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                warnings.push(format!(
+                    "skipped nested packages: cannot parse {}: {}",
+                    walk_root.join("Cargo.toml").display(),
+                    error.message().replace('\n', " ")
+                ));
+                return scope;
+            }
+        };
+        let workspace = manifest.get("workspace").and_then(Value::as_table);
+        for member in workspace_strings(workspace, "members") {
+            let dir = scope.resolve(member);
+            if let Ok(relative) = dir.strip_prefix(&scope.root) {
+                match Pattern::new(&relative.to_string_lossy()) {
+                    Ok(pattern) => scope.members.push(pattern),
+                    Err(error) => warnings.push(format!(
+                        "skipped workspace member {member:?} in {}: {error}",
+                        walk_root.join("Cargo.toml").display()
+                    )),
+                }
+            }
+            scope.member_dirs.push(dir);
         }
+        for exclude in workspace_strings(workspace, "exclude") {
+            let dir = scope.resolve(exclude);
+            scope.exclude.push(dir);
+        }
+        for path in dependency_paths(&manifest) {
+            let dir = scope.resolve(path);
+            scope.dependencies.push(dir);
+        }
+        scope
+    }
+
+    /// Resolve a manifest path against the root directory.
+    fn resolve(&self, path: &str) -> PathBuf {
+        normalize_path(&self.root.join(path))
     }
 
     /// Return `true` when the root manifest includes the package in `dir`.
     ///
-    /// A workspace member must match a `members` pattern and no `exclude`
-    /// pattern. A path dependency counts as included on its own.
+    /// `dir` is a path the walk reached from `walk_root`. A path dependency
+    /// is always included. A workspace member must match a `members` glob and
+    /// sit outside every `exclude` directory, unless a `members` entry names
+    /// it or a directory above it.
     fn includes(&self, dir: &Path) -> bool {
-        let dir = normalize_path(dir);
-        if self.paths.contains(&dir) {
-            return true;
-        }
-        let Some(relative) = relative_path(&self.root, &dir) else {
+        let Ok(relative) = dir.strip_prefix(&self.walk_root) else {
             return false;
         };
-        let relative = relative.to_string_lossy().replace('\\', "/");
-        let excluded = self
-            .exclude
-            .iter()
-            .any(|pattern| glob_matches(pattern, &relative));
+        let dir = self.root.join(relative);
+        if self.dependencies.contains(&dir) {
+            return true;
+        }
+        let excluded = self.exclude.iter().any(|exclude| dir.starts_with(exclude))
+            && !self
+                .member_dirs
+                .iter()
+                .any(|member| dir.starts_with(member));
         !excluded
             && self
                 .members
                 .iter()
-                .any(|pattern| glob_matches(pattern, &relative))
+                .any(|pattern| pattern.matches_path_with(relative, MEMBER_GLOB))
     }
 }
 
-/// `[workspace]` lists and `path` entries read from a root manifest.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ManifestScope {
-    /// `members` entries.
-    members: Vec<String>,
-    /// `exclude` entries.
-    exclude: Vec<String>,
-    /// Every `path = "..."` value.
-    paths: Vec<String>,
+/// Return the strings in the `key` array of the `[workspace]` table.
+fn workspace_strings<'a>(workspace: Option<&'a Table>, key: &str) -> impl Iterator<Item = &'a str> {
+    workspace
+        .and_then(|workspace| workspace.get(key))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
 }
 
-impl ManifestScope {
-    /// Parse the subset of TOML that the repository walk needs.
-    ///
-    /// Reads `[workspace]` table keys and every `path` value, including the
-    /// ones inside an inline table such as `helper = { path = "helper" }`.
-    fn parse(text: &str) -> Self {
-        let mut scope = Self::default();
-        let mut table = String::new();
-        let mut lines = text.lines();
-        while let Some(raw) = lines.next() {
-            let line = strip_comment(raw).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(header) = table_header(line) {
-                table = header;
-                continue;
-            }
-            let Some((key, value)) = split_assignment(line) else {
-                continue;
-            };
-            let key = key.trim();
-            let mut value = value.trim().to_owned();
-            if value.starts_with('[') {
-                while !brackets_balanced(&value) {
-                    let Some(next) = lines.next() else {
-                        break;
-                    };
-                    value.push(' ');
-                    value.push_str(strip_comment(next).trim());
-                }
-            }
-            if table == "workspace" {
-                if key == "members" {
-                    scope.members.extend(quoted_strings(&value));
-                } else if key == "exclude" {
-                    scope.exclude.extend(quoted_strings(&value));
-                }
-            }
-            collect_path_values(key, &value, &mut scope.paths);
-        }
-        scope
-    }
-}
-
-/// Return the table name when `line` is a `[table]` or `[[table]]` header.
-fn table_header(line: &str) -> Option<String> {
-    let inner = line.strip_prefix('[')?.strip_suffix(']')?;
-    Some(
-        inner
-            .trim_matches(|ch| ch == '[' || ch == ']')
-            .trim()
-            .to_owned(),
-    )
-}
-
-/// Remove a trailing comment from one manifest line.
-fn strip_comment(line: &str) -> &str {
-    let end = find_unquoted(line, '#').unwrap_or(line.len());
-    &line[..end]
-}
-
-/// Split one manifest line at the first `=` outside a string.
-fn split_assignment(line: &str) -> Option<(&str, &str)> {
-    let index = find_unquoted(line, '=')?;
-    Some((&line[..index], &line[index + 1..]))
-}
-
-/// Return the byte index of the first `needle` outside a quoted string.
-fn find_unquoted(text: &str, needle: char) -> Option<usize> {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (index, ch) in text.char_indices() {
-        if let Some(active) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' && active == '"' {
-                escaped = true;
-            } else if ch == active {
-                quote = None;
-            }
-            continue;
-        }
-        if ch == needle {
-            return Some(index);
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        }
-    }
-    None
-}
-
-/// Split `text` at every `separator` outside a quoted string.
-fn split_unquoted(text: &str, separator: char) -> Vec<&str> {
-    let mut pieces = Vec::new();
-    let mut rest = text;
-    while let Some(index) = find_unquoted(rest, separator) {
-        pieces.push(&rest[..index]);
-        rest = &rest[index + separator.len_utf8()..];
-    }
-    pieces.push(rest);
-    pieces
-}
-
-/// Return `true` when every `[` in `value` closes before the end.
-fn brackets_balanced(value: &str) -> bool {
-    let mut depth = 0_usize;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in value.chars() {
-        if let Some(active) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' && active == '"' {
-                escaped = true;
-            } else if ch == active {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    depth == 0
-}
-
-/// Collect every quoted string in `value`.
-fn quoted_strings(value: &str) -> Vec<String> {
-    let mut strings = Vec::new();
-    let mut rest = value;
-    while let Some(start) = rest.find(['"', '\'']) {
-        let quote = rest[start..].chars().next().expect("quote character");
-        let after = &rest[start + quote.len_utf8()..];
-        let Some(end) = closing_quote(after, quote) else {
-            break;
-        };
-        strings.push(after[..end].to_owned());
-        rest = &after[end + quote.len_utf8()..];
-    }
-    strings
-}
-
-/// Return the byte index of the quote that closes a string at the front.
-fn closing_quote(text: &str, quote: char) -> Option<usize> {
-    let mut escaped = false;
-    for (index, ch) in text.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' && quote == '"' {
-            escaped = true;
-        } else if ch == quote {
-            return Some(index);
-        }
-    }
-    None
-}
-
-/// Record `path` entries from a key/value line, including inline tables.
-fn collect_path_values(key: &str, value: &str, paths: &mut Vec<String>) {
-    let key = key.trim_matches(['"', '\'']);
-    if key == "path" {
-        if value.starts_with(['"', '\''])
-            && let Some(path) = quoted_strings(value).first()
-        {
-            paths.push(path.clone());
-        }
-        return;
-    }
-    if value.starts_with('{') {
-        let inner = value.trim_start_matches('{').trim_end_matches('}');
-        for entry in split_unquoted(inner, ',') {
-            if let Some((entry_key, entry_value)) = split_assignment(entry) {
-                collect_path_values(entry_key.trim(), entry_value.trim(), paths);
-            }
-        }
-    }
+/// Return the `path` of every dependency that the manifest declares.
+fn dependency_paths(manifest: &Table) -> impl Iterator<Item = &str> {
+    let targets = manifest
+        .get("target")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flat_map(Table::values)
+        .filter_map(Value::as_table);
+    let workspace = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(Value::as_table);
+    std::iter::once(manifest)
+        .chain(targets)
+        .flat_map(|table| {
+            DEPENDENCY_TABLES
+                .iter()
+                .filter_map(|key| table.get(*key).and_then(Value::as_table))
+        })
+        .chain(workspace)
+        .flat_map(Table::values)
+        .filter_map(|dependency| dependency.get("path").and_then(Value::as_str))
 }
 
 /// Remove `.` and `..` components from `path` without touching the file system.
+///
+/// A `..` removes the component before it. A `..` at the start of a relative
+/// path stays, and a `..` right after the root is dropped.
 fn normalize_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() && !normalized.has_root() {
-                    normalized.push(component.as_os_str());
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => normalized.push(component.as_os_str()),
+            },
             _ => normalized.push(component.as_os_str()),
         }
     }
     normalized
-}
-
-/// Normalize a manifest glob pattern to `/`-separated form.
-fn normalize_glob(pattern: &str) -> String {
-    normalize_path(Path::new(pattern))
-        .to_string_lossy()
-        .replace('\\', "/")
-}
-
-/// Return `dir` relative to `root` when `dir` is inside it.
-fn relative_path(root: &Path, dir: &Path) -> Option<PathBuf> {
-    let root_components: Vec<Component> = root.components().collect();
-    let dir_components: Vec<Component> = dir.components().collect();
-    let remainder = dir_components.strip_prefix(root_components.as_slice())?;
-    let mut relative = PathBuf::new();
-    for component in remainder {
-        relative.push(component.as_os_str());
-    }
-    Some(relative)
-}
-
-/// Match a `/`-separated glob pattern against a `/`-separated relative path.
-///
-/// `*` and `?` match inside one path segment; a `**` segment matches any
-/// number of segments.
-fn glob_matches(pattern: &str, path: &str) -> bool {
-    let pattern: Vec<&str> = pattern
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    let path: Vec<&str> = path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    match_segments(&pattern, &path)
-}
-
-/// Match path segments against pattern segments.
-fn match_segments(pattern: &[&str], path: &[&str]) -> bool {
-    let Some((segment, rest)) = pattern.split_first() else {
-        return path.is_empty();
-    };
-    if *segment == "**" {
-        return (0..=path.len()).any(|skip| match_segments(rest, &path[skip..]));
-    }
-    let Some((first, tail)) = path.split_first() else {
-        return false;
-    };
-    segment_matches(segment, first) && match_segments(rest, tail)
-}
-
-/// Match one path segment against a glob segment with `*` and `?` wildcards.
-fn segment_matches(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let (mut pattern_index, mut text_index) = (0, 0);
-    let mut star = None;
-    let mut star_text = 0;
-    while text_index < text.len() {
-        if pattern_index < pattern.len()
-            && (pattern[pattern_index] == '?' || pattern[pattern_index] == text[text_index])
-        {
-            pattern_index += 1;
-            text_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
-            star = Some(pattern_index);
-            star_text = text_index;
-            pattern_index += 1;
-        } else if let Some(star_index) = star {
-            star_text += 1;
-            text_index = star_text;
-            pattern_index = star_index + 1;
-        } else {
-            return false;
-        }
-    }
-    while pattern_index < pattern.len() && pattern[pattern_index] == '*' {
-        pattern_index += 1;
-    }
-    pattern_index == pattern.len()
 }
 
 /// Return layout signals for a package manifest in `dir`.
@@ -1030,6 +868,11 @@ fn package_target_signals(manifest: &Manifest, dir: Option<&Path>) -> Vec<Signal
 /// Return `true` when `path` is a regular file and not a symlink.
 fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+/// Return `true` when `path` is a file, following symlinks.
+fn has_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Map an I/O failure on a directory to a path-naming error.

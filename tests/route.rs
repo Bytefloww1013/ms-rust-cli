@@ -711,6 +711,256 @@ fn repo_walk_of_this_repository_skips_fixture_crates() {
     );
 }
 
+/// Run `msrust` with `dir` as the working directory.
+fn run_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_msrust"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("failed to execute msrust binary")
+}
+
+/// Assert that the panicking binary probe crate left no trace in `doc`.
+fn assert_no_binary_probe(doc: &Value) {
+    let topic_slugs = slugs(topics(doc));
+    assert!(
+        !topic_slugs.contains(&"application-guidelines"),
+        "a crate outside the root manifest leaked: {topic_slugs:?}"
+    );
+    let selected_ids = ids(selected(doc));
+    assert!(
+        !selected_ids.contains(&"M-PANIC-IS-STOP"),
+        "a crate outside the root manifest leaked: {selected_ids:?}"
+    );
+}
+
+#[test]
+fn repo_walk_reads_the_root_manifest_of_a_relative_parent_root() {
+    let dir = TestDir::new("relative-root");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"outer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write("src/main.rs", "fn main() {}\n");
+    dir.write(
+        "a/b/Cargo.toml",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write("a/b/src/lib.rs", "pub unsafe fn inner() {}\n");
+
+    let doc = json_doc(&run_in(
+        &dir.path.join("a/b"),
+        &["route", "--repo", "../..", "--json"],
+    ));
+    assert_eq!(slugs(topics(&doc)), ["application-guidelines"]);
+    assert_empty(selected(&doc));
+}
+
+#[test]
+fn repo_walk_ignores_root_manifest_entries_that_leave_the_repository() {
+    let dir = TestDir::new("parent-escape");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [workspace]\nmembers = [\"../../*\"]\n\n\
+         [dependencies]\nescape = { path = \"../../sub\" }\n",
+    );
+    dir.write("src/lib.rs", "pub fn ok() {}\n");
+    dir.write(
+        "sub/Cargo.toml",
+        "[package]\nname = \"sub\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write("sub/src/main.rs", "fn main() { panic!(\"escaped\"); }\n");
+
+    let doc = json_doc(&run_in(&dir.path, &["route", "--repo", ".", "--json"]));
+    assert_baseline(&doc);
+    assert_no_binary_probe(&doc);
+}
+
+#[test]
+fn repo_walk_ignores_path_keys_outside_dependency_tables() {
+    let repo = fixture("metadata-paths");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    assert_baseline(&doc);
+    let topic_slugs = slugs(topics(&doc));
+    for expected in LIBRARY_TOPIC_SLUGS {
+        assert!(
+            topic_slugs.contains(expected),
+            "missing {expected} in {topic_slugs:?}"
+        );
+    }
+    assert_no_binary_probe(&doc);
+}
+
+#[test]
+fn repo_walk_excludes_crates_below_an_excluded_directory() {
+    let repo = fixture("workspace-exclude-dir");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    assert_baseline(&doc);
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&"M-UNSAFE"),
+        "included workspace member was skipped: {selected_ids:?}"
+    );
+    assert_no_binary_probe(&doc);
+}
+
+#[test]
+fn repo_walk_reads_dotted_keys_and_skips_multi_line_strings() {
+    let repo = fixture("dotted-keys");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    assert_baseline(&doc);
+    let topic_slugs = slugs(topics(&doc));
+    assert!(
+        topic_slugs.contains(&"ffi-guidelines"),
+        "dotted workspace.members was skipped: {topic_slugs:?}"
+    );
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&"M-UNSAFE"),
+        "dotted helper.path dependency was skipped: {selected_ids:?}"
+    );
+    assert_no_binary_probe(&doc);
+}
+
+#[test]
+fn repo_walk_keeps_included_crates_nested_in_an_unlisted_package() {
+    let repo = fixture("nested-under-unlisted");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
+    assert_baseline(&doc);
+    let topic_slugs = slugs(topics(&doc));
+    assert!(
+        topic_slugs.contains(&"ffi-guidelines"),
+        "workspace member under an unlisted package was skipped: {topic_slugs:?}"
+    );
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&"M-UNSAFE"),
+        "path dependency under an unlisted package was skipped: {selected_ids:?}"
+    );
+    assert!(
+        !selected_ids.contains(&"M-INTEGRATION-TESTS"),
+        "the unlisted package's tests/ directory leaked: {selected_ids:?}"
+    );
+    assert_no_binary_probe(&doc);
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_walk_reads_a_symlinked_root_manifest() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new("symlinked-manifest");
+    dir.write(
+        "real.toml",
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    symlink("real.toml", dir.path.join("Cargo.toml")).expect("creates manifest symlink");
+    dir.write("src/lib.rs", "pub fn ok() {}\n");
+    dir.write(
+        "vendor/Cargo.toml",
+        "[package]\nname = \"vendor\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write("vendor/src/main.rs", "fn main() { panic!(\"vendor\"); }\n");
+
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&dir.path), "--json"]));
+    assert_eq!(slugs(topics(&doc)), LIBRARY_TOPIC_SLUGS);
+    assert_no_binary_probe(&doc);
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_walk_through_a_symlinked_root_matches_real_path_dependencies() {
+    use std::os::unix::fs::symlink;
+
+    let real = TestDir::new("symlinked-root-real");
+    let links = TestDir::new("symlinked-root-links");
+    let real_name = real
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("test directory name is UTF-8");
+    real.write(
+        "Cargo.toml",
+        &format!(
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [dependencies]\nhelper = {{ path = \"../{real_name}/helper\" }}\n"
+        ),
+    );
+    real.write("src/lib.rs", "pub fn ok() {}\n");
+    real.write(
+        "helper/Cargo.toml",
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    real.write("helper/src/lib.rs", "pub unsafe fn helper() {}\n");
+    let link = links.path.join("repo");
+    symlink(&real.path, &link).expect("creates root symlink");
+
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&link), "--json"]));
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&"M-UNSAFE"),
+        "path dependency written through the real root was skipped: {selected_ids:?}"
+    );
+}
+
+#[test]
+fn repo_walk_warns_when_the_root_manifest_is_too_large() {
+    let dir = TestDir::new("oversized-manifest");
+    let padding = format!("# {}\n", "x".repeat(100)).repeat(11_000);
+    let manifest = dir.write(
+        "Cargo.toml",
+        &format!("[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{padding}"),
+    );
+    dir.write("src/lib.rs", "pub fn ok() {}\n");
+    dir.write(
+        "vendor/Cargo.toml",
+        "[package]\nname = \"vendor\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write("vendor/src/main.rs", "fn main() { panic!(\"vendor\"); }\n");
+
+    let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
+    assert!(
+        lines[0].contains(path_arg(&manifest)),
+        "warning does not name the manifest:\n{warn}"
+    );
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert_no_binary_probe(&doc);
+}
+
+#[test]
+fn repo_walk_warns_when_the_root_manifest_is_not_valid_toml() {
+    let dir = TestDir::new("invalid-manifest");
+    let manifest = dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies\n",
+    );
+    dir.write("src/lib.rs", "pub fn ok() {}\n");
+    dir.write(
+        "vendor/Cargo.toml",
+        "[package]\nname = \"vendor\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write("vendor/src/main.rs", "fn main() { panic!(\"vendor\"); }\n");
+
+    let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
+    assert!(
+        lines[0].contains(path_arg(&manifest)),
+        "warning does not name the manifest:\n{warn}"
+    );
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert_no_binary_probe(&doc);
+}
+
 #[test]
 fn task_text_routes_through_search_without_stop_word_noise() {
     let doc = json_doc(&run(&["route", "--task", "write a proc macro", "--json"]));

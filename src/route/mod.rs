@@ -444,8 +444,8 @@ fn task_hit_reasons<'a>(
 /// when `named` holds `M-THREAD-SAFE`, an id that the corpus lacks. A bare
 /// word that resolves to a named id also leaves the result, so
 /// `"M-UNSAFE unsafe performance"` searches only `performance`. Words are
-/// trimmed as [`exact_id_matches`] trims them, so both agree on which words
-/// name an id.
+/// trimmed as [`exact_id_matches`] trims them, so both see the same word
+/// boundaries.
 fn words_outside_named_ids(
     corpus: &Corpus,
     query: &str,

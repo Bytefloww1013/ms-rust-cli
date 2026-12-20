@@ -602,10 +602,15 @@ struct RootManifest {
 ///
 /// Returns `None` when the root holds no `Cargo.toml`. A root manifest that
 /// cannot be read or parsed still counts as present, so the walk skips nested
-/// packages that it cannot prove are included.
+/// packages that it cannot prove are included. A broken symlink counts as a
+/// manifest that cannot be read.
 fn scan_root_manifest(root: &Path, state: &mut RepoSignals) -> Option<RootManifest> {
     let path = root.join("Cargo.toml");
-    if !has_file(&path) {
+    let present = match fs::metadata(&path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(_) => fs::symlink_metadata(&path).is_ok(),
+    };
+    if !present {
         return None;
     }
     let real_root = fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));

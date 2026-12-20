@@ -870,6 +870,35 @@ fn repo_walk_reads_a_symlinked_root_manifest() {
 
 #[cfg(unix)]
 #[test]
+fn repo_walk_warns_when_the_root_manifest_is_a_broken_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new("broken-manifest-link");
+    let manifest = dir.path.join("Cargo.toml");
+    symlink("missing.toml", &manifest).expect("creates manifest symlink");
+    dir.write("src/lib.rs", "pub fn ok() {}\n");
+    dir.write(
+        "vendor/Cargo.toml",
+        "[package]\nname = \"vendor\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write("vendor/src/main.rs", "fn main() { panic!(\"vendor\"); }\n");
+
+    let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
+    assert!(
+        lines[0].contains("cannot read") && lines[0].contains(path_arg(&manifest)),
+        "warning does not say the manifest cannot be read:\n{warn}"
+    );
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert_no_binary_probe(&doc);
+}
+
+#[cfg(unix)]
+#[test]
 fn repo_walk_through_a_symlinked_root_matches_real_path_dependencies() {
     use std::os::unix::fs::symlink;
 

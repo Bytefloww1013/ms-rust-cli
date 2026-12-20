@@ -1536,7 +1536,7 @@ patched = { path = "patched" }
 
 #[cfg(test)]
 mod task_phrase_tests {
-    use super::{TASK_PHRASES, add_phrase_terms};
+    use super::{TASK_PHRASES, TASK_STOP_WORDS, add_phrase_terms};
     use crate::corpus::corpus;
     use crate::search::{SearchOptions, search};
 
@@ -1566,6 +1566,20 @@ mod task_phrase_tests {
                     "missing corpus term {term:?} for phrase {phrase:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn every_task_phrase_keeps_a_word_outside_the_stop_list() {
+        for entry in TASK_PHRASES {
+            assert!(
+                entry
+                    .phrase
+                    .split(' ')
+                    .any(|word| !TASK_STOP_WORDS.contains(&word)),
+                "phrase {:?} would leave a lone term in the query",
+                entry.phrase
+            );
         }
     }
 

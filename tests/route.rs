@@ -1635,6 +1635,23 @@ fn task_method_or_a_function_phrase_selects_regular_fn() {
 }
 
 #[test]
+fn task_phrase_does_not_match_across_a_spaced_dash_or_blank_line() {
+    for task in [
+        "spawn a worker thread\n- safe shutdown on drop",
+        "spawn a worker thread\n\nSafe shutdown on drop",
+        "worker thread - safe shutdown on drop",
+        "worker thread \u{2013} safe shutdown on drop",
+    ] {
+        let doc = json_doc(&run(&["route", "--task", task, "--json"]));
+        let selected_ids = ids(selected(&doc));
+        assert!(
+            !selected_ids.contains(&"M-TYPES-SEND"),
+            "task: {task:?}, selected: {selected_ids:?}"
+        );
+    }
+}
+
+#[test]
 fn task_phrase_terms_join_the_words_outside_a_named_id() {
     // M-LINT-OVERRIDE-EXPECT scores 177.0, so the first floor of 70.8 drops
     // M-TYPES-SEND at 59.35. Only the search of the other words selects it.

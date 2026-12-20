@@ -613,15 +613,27 @@ fn filter_task_text(corpus: &Corpus, task: &str) -> String {
 ///
 /// A phrase matches when its words occur in order as whole words inside one
 /// clause of `task`. Case is ignored. Clauses end at every character that
-/// [`stays_in_clause`] rejects, such as `,`, `.` and `(`, so `thread, safe`
-/// does not match `thread safe`. Inside a clause, words split at every
-/// non-alphanumeric character, so `Thread-Safe` matches the phrase
+/// [`stays_in_clause`] rejects, such as `,`, `.`, `(`, a spaced dash and the
+/// line break before a blank line, so neither `thread, safe` nor
+/// `thread - safe` matches `thread safe`. Inside a clause, words split at
+/// every non-alphanumeric character, so `Thread-Safe` matches the phrase
 /// `thread safe`, and the text `thread safety` does not. Returns `query`
 /// unchanged when no phrase matches.
 fn add_phrase_terms(task: &str, mut query: String) -> String {
-    let lowered = task.to_lowercase();
-    let clauses: Vec<Vec<&str>> = lowered
-        .split(|ch: char| !stays_in_clause(ch))
+    let lowered: Vec<char> = task.to_lowercase().chars().collect();
+    let marked: String = lowered
+        .iter()
+        .enumerate()
+        .map(|(index, &ch)| {
+            if stays_in_clause(&lowered, index) {
+                ch
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    let clauses: Vec<Vec<&str>> = marked
+        .split('.')
         .map(|clause| {
             clause
                 .split(|ch: char| !ch.is_alphanumeric())
@@ -647,15 +659,31 @@ fn add_phrase_terms(task: &str, mut query: String) -> String {
     query
 }
 
-/// Return `true` when `ch` can sit inside one clause of task text.
+/// Return `true` when the character at `index` of `chars` can sit inside one
+/// clause of task text.
 ///
-/// Letters, digits, whitespace, `_` and the hyphens `-`, U+2010 and U+2011 and
-/// the en dash U+2013 join words. Every other character, such as `,`, `.`,
-/// `;` or a bracket, ends the clause.
-fn stays_in_clause(ch: char) -> bool {
-    ch.is_alphanumeric()
-        || ch.is_whitespace()
-        || matches!(ch, '_' | '-' | '\u{2010}' | '\u{2011}' | '\u{2013}')
+/// Letters, digits, `_` and whitespace join words, so a tab, an NBSP and a
+/// single line break do too. A line break that starts a line holding only
+/// whitespace ends the clause. The hyphens `-`, U+2010 and U+2011 and the en
+/// dash U+2013 join words only with a letter or digit on both sides, so
+/// `thread-safe` stays one clause and `thread - safe` does not. Every other
+/// character, such as `,`, `.`, `;` or a bracket, ends the clause.
+fn stays_in_clause(chars: &[char], index: usize) -> bool {
+    let ch = chars[index];
+    let after = &chars[index + 1..];
+    match ch {
+        '\n' => !after
+            .iter()
+            .take_while(|next| next.is_whitespace())
+            .any(|&next| next == '\n'),
+        '-' | '\u{2010}' | '\u{2011}' | '\u{2013}' => {
+            index
+                .checked_sub(1)
+                .is_some_and(|before| chars[before].is_alphanumeric())
+                && after.first().is_some_and(|next| next.is_alphanumeric())
+        }
+        _ => ch.is_alphanumeric() || ch.is_whitespace() || ch == '_',
+    }
 }
 
 /// Read a file as UTF-8 text, naming the path on failure.
@@ -1548,6 +1576,11 @@ mod task_phrase_tests {
             ("(thread safe)", "send"),
             (".thread safe.", "send"),
             ("thread_safe", "send"),
+            ("thread-safe", "send"),
+            ("thread\tsafe", "send"),
+            ("thread\nsafe", "send"),
+            ("thread\r\nsafe", "send"),
+            ("thread\u{a0}safe", "send"),
             ("thread\t\nsafe", "send"),
             ("thread\u{2010}safe", "send"),
             ("thread\u{2011}safe", "send"),
@@ -1569,6 +1602,14 @@ mod task_phrase_tests {
             "safe thread",
             "thread, safe",
             "thread. Safety first",
+            "thread - safe",
+            "thread -safe",
+            "thread- safe",
+            "thread \u{2013} safe",
+            "thread\n- safe",
+            "thread\n\nsafe",
+            "thread\n \t\nsafe",
+            "thread\r\n\r\nsafe",
             "minimum supported rust versions",
         ] {
             assert_eq!(

@@ -225,9 +225,9 @@ fn follows_extern_keyword(code: &str) -> bool {
         .strip_suffix("extern")
         .is_some_and(|before| {
             before
-                .as_bytes()
-                .last()
-                .is_none_or(|&byte| !is_ident_byte(byte))
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !is_ident_char(ch))
         })
 }
 
@@ -330,7 +330,7 @@ fn has_repr_c(text: &str) -> bool {
     let mut open: Vec<Option<ReprList>> = Vec::new();
     for (index, &byte) in bytes.iter().enumerate() {
         match byte {
-            b'(' => open.push(opens_repr_list(bytes, index).then_some(ReprList {
+            b'(' => open.push(opens_repr_list(text, index).then_some(ReprList {
                 item_start: index + 1,
                 names_c: false,
             })),
@@ -361,13 +361,17 @@ struct ReprList {
     names_c: bool,
 }
 
-/// Return `true` when the `(` at `paren` follows `repr` with no identifier byte before it.
-fn opens_repr_list(bytes: &[u8], paren: usize) -> bool {
-    const KEYWORD: &[u8] = b"repr";
+/// Return `true` when the `(` at `paren` follows `repr` with no identifier character before it.
+fn opens_repr_list(text: &str, paren: usize) -> bool {
+    const KEYWORD: &str = "repr";
     let Some(start) = paren.checked_sub(KEYWORD.len()) else {
         return false;
     };
-    &bytes[start..paren] == KEYWORD && (start == 0 || !is_ident_byte(bytes[start - 1]))
+    text.get(start..paren) == Some(KEYWORD)
+        && text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_ident_char(ch))
 }
 
 /// Return `true` when source defines a `macro_rules!` macro.
@@ -406,11 +410,16 @@ fn has_static_mut_item(text: &str) -> bool {
 
 /// Return the byte range of each occurrence of `keyword` in `text` that is a whole word.
 fn keyword_spans(text: &str, keyword: &str) -> impl Iterator<Item = Range<usize>> {
-    let bytes = text.as_bytes();
     text.match_indices(keyword).filter_map(move |(start, _)| {
         let end = start + keyword.len();
-        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        let after_ok = bytes.get(end).is_none_or(|&byte| !is_ident_byte(byte));
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_ident_char(ch));
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !is_ident_char(ch));
         (before_ok && after_ok).then_some(start..end)
     })
 }
@@ -420,18 +429,26 @@ pub(crate) fn has_test_attribute(text: &str) -> bool {
     text.contains("#[cfg(test)]") || text.contains("#[test]")
 }
 
-/// Return `true` when `byte` can be part of an identifier.
+/// Return `true` when `byte` can be part of an ASCII identifier word.
 fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Return `true` when `needle` occurs without a following identifier byte.
+/// Return `true` when `ch` can be part of a Rust identifier.
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Return `true` when `needle` occurs without a following identifier character.
 fn contains_not_followed_by_ident(text: &str, needle: &str) -> bool {
-    let bytes = text.as_bytes();
     let mut start = 0;
     while let Some(offset) = text[start..].find(needle) {
         let end = start + offset + needle.len();
-        if end >= bytes.len() || !is_ident_byte(bytes[end]) {
+        if text[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !is_ident_char(ch))
+        {
             return true;
         }
         start = end;
@@ -439,13 +456,16 @@ fn contains_not_followed_by_ident(text: &str, needle: &str) -> bool {
     false
 }
 
-/// Return `true` when `needle` occurs without a preceding identifier byte.
+/// Return `true` when `needle` occurs without a preceding identifier character.
 fn contains_not_preceded_by_ident(text: &str, needle: &str) -> bool {
-    let bytes = text.as_bytes();
     let mut start = 0;
     while let Some(offset) = text[start..].find(needle) {
         let index = start + offset;
-        if index == 0 || !is_ident_byte(bytes[index - 1]) {
+        if text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_ident_char(ch))
+        {
             return true;
         }
         start = index + needle.len();
@@ -458,9 +478,7 @@ fn starts_with_keyword(rest: &str, keyword: &str) -> bool {
     let Some(tail) = rest.strip_prefix(keyword) else {
         return false;
     };
-    tail.as_bytes()
-        .first()
-        .is_none_or(|&byte| !is_ident_byte(byte))
+    tail.chars().next().is_none_or(|ch| !is_ident_char(ch))
 }
 
 #[cfg(test)]
@@ -851,6 +869,83 @@ mod tests {
         assert_eq!(
             source_signals("// repr(\n#[repr(u8, /* C */ C)]\nenum Tag { A }"),
             [Signal::Ffi]
+        );
+    }
+
+    #[test]
+    fn unicode_identifiers_do_not_form_keyword_boundaries() {
+        // `unsafe`
+        assert!(!has_unsafe("éunsafe { *ptr }"));
+        assert!(!has_unsafe("unsafeé { *ptr }"));
+        assert!(has_unsafe("unsafe { café(); }"));
+        // `extern`
+        assert!(!has_ffi("éextern \"C\" fn f() {}"));
+        assert!(!has_ffi("externé \"C\" fn f() {}"));
+        assert!(has_ffi("extern \"C\" fn café_é() {}"));
+        // `static` and `mut`
+        assert!(!has_statics("éstatic mut X: u8 = 0;"));
+        assert!(!has_statics("staticé mut X: u8 = 0;"));
+        assert!(!has_statics("static muté X: u8 = 0;"));
+        assert!(!has_statics("fn f(x: &'staticé mut u8) {}"));
+        assert!(has_statics("static mut Xé: u8 = 0;"));
+        assert!(has_statics("éstaticé();\nstatic mut X: u8 = 0;"));
+        assert_eq!(
+            source_signals("static /* é */ mut X: u8 = 0;"),
+            [Signal::Statics]
+        );
+        assert!(!has_statics("fn f(x: &'static mut u8) {}"));
+        // `repr`
+        assert!(!has_ffi("#[érepr(C)]\nstruct X;"));
+        assert!(!has_ffi("#[repré(C)]\nstruct X;"));
+        assert!(has_ffi("#[repr(C)]\nstruct É;"));
+        // `.await`
+        assert!(!has_async("let x = fut.awaité;"));
+        assert!(!has_async("let x = fut.await_;"));
+        assert!(has_async("let x = é.await;"));
+        // `unwrap(` and `expect(`
+        assert!(!has_panic("let x = éunwrap();"));
+        assert!(!has_panic("let x = unwrapé();"));
+        assert!(!has_panic("let x = éexpect(\"x\");"));
+        assert!(!has_panic("let x = expecté(\"x\");"));
+        assert!(has_panic("let x = résultat.expect(\"x\");"));
+    }
+
+    #[test]
+    fn unicode_adjacent_keywords_in_source_signals_stay_quiet() {
+        assert_eq!(source_signals("éunsafe { café(); }"), NONE);
+        assert_eq!(source_signals("let caféextern = \"C\";"), NONE);
+        assert_eq!(source_signals("éextern \"C\" fn f() {}"), NONE);
+        assert_eq!(source_signals("éstatic mut X: u8 = 0;"), NONE);
+        assert_eq!(source_signals("#[érepr(C)]\nstruct X;"), NONE);
+        assert_eq!(source_signals("let x = fut.awaité;"), NONE);
+        assert_eq!(source_signals("let x = éunwrap();"), NONE);
+        assert_eq!(source_signals("let x = éexpect(\"x\");"), NONE);
+    }
+
+    #[test]
+    fn unicode_comments_and_literals_stay_blank_without_shifting_tokens() {
+        assert_eq!(source_signals("// café unsafe {}\nfn f() {}"), NONE);
+        assert_eq!(source_signals("/* café unsafe {} */ let x = 1;"), NONE);
+        assert_eq!(source_signals("/// éstatic mut X\nfn f() {}"), NONE);
+        assert_eq!(source_signals("let x = \"éunsafe { éstatic mut }\";"), NONE);
+        assert_eq!(source_signals("let x = b\"café unsafe {}\";"), NONE);
+        assert_eq!(source_signals("let x = r#\"café unsafe {}\"#;"), NONE);
+        assert_eq!(
+            source_signals("let x = br#\"é extern \\\"C\\\" static mut\"#;"),
+            NONE
+        );
+        assert_eq!(source_signals("let x = cr#\"é unwrap() .await\"#;"), NONE);
+        assert_eq!(
+            source_signals("let q = 'é'; unsafe {}"),
+            [Signal::UnsafeCode]
+        );
+        assert_eq!(
+            source_signals("let café = r#\"é\"#; /* é */ unsafe {}"),
+            [Signal::UnsafeCode]
+        );
+        assert_eq!(
+            source_signals("let café = \"é\"; // é unsafe\nunsafe extern \"C\" fn é_fn() {}"),
+            [Signal::UnsafeCode, Signal::Ffi]
         );
     }
 

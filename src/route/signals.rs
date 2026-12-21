@@ -196,7 +196,9 @@ fn char_literal_close(text: &str, open: usize) -> Option<usize> {
 /// string ends at the first quote followed by as many `#`. Anything else, such
 /// as the raw identifier `r#type`, returns `None`.
 fn raw_string_bounds(text: &str, start: usize, word_end: usize) -> Option<(Range<usize>, usize)> {
-    if !matches!(&text[start..word_end], "r" | "br" | "cr") {
+    if text[..start].chars().next_back().is_some_and(is_ident_char)
+        || !matches!(&text[start..word_end], "r" | "br" | "cr")
+    {
         return None;
     }
     let bytes = text.as_bytes();
@@ -885,10 +887,18 @@ mod tests {
         // `static` and `mut`
         assert!(!has_statics("éstatic mut X: u8 = 0;"));
         assert!(!has_statics("staticé mut X: u8 = 0;"));
+        assert!(!has_statics("static émut X: u8 = 0;"));
         assert!(!has_statics("static muté X: u8 = 0;"));
         assert!(!has_statics("fn f(x: &'staticé mut u8) {}"));
         assert!(has_statics("static mut Xé: u8 = 0;"));
         assert!(has_statics("éstaticé();\nstatic mut X: u8 = 0;"));
+        // 3- and 4-byte UTF-8 characters (CJK and non-BMP letter)
+        assert!(!has_unsafe("漢unsafe { *ptr }"));
+        assert!(!has_unsafe("unsafe𐐀 { *ptr }"));
+        assert!(!has_statics("static 漢mut X: u8 = 0;"));
+        assert_eq!(source_signals(r##"m!(ér#"a\"#; unsafe {})"##), NONE);
+        assert_eq!(source_signals(r##"m!(ébr#"a\"#; unsafe {})"##), NONE);
+        assert_eq!(source_signals(r##"m!(écr#"a\"#; unsafe {})"##), NONE);
         assert_eq!(
             source_signals("static /* é */ mut X: u8 = 0;"),
             [Signal::Statics]

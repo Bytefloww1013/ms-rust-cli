@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use serde_json::Value;
+
+mod common;
+use common::{run, stderr, stdout};
 
 /// Expected universal baseline guideline ids in upstream order.
 const BASELINE_IDS: &[&str] = &[
@@ -19,21 +21,6 @@ const BASELINE_IDS: &[&str] = &[
     "M-WEASEL-WORDS",
 ];
 
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_msrust"))
-        .args(args)
-        .output()
-        .expect("failed to execute msrust binary")
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
-}
-
 fn fixture(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -44,8 +31,8 @@ fn path_arg(path: &Path) -> &str {
     path.to_str().expect("test path is UTF-8")
 }
 
-fn json_doc(output: &Output) -> Value {
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(output));
+fn json_doc(output: &ms_rust_cli::runner::CliOutcome) -> Value {
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(output));
     assert_eq!(stderr(output), "");
     serde_json::from_str(&stdout(output)).expect("stdout is one JSON document")
 }
@@ -368,7 +355,7 @@ fn static_lifetime_on_a_mut_reference_does_not_select_avoid_statics() {
 fn text_output_orders_sections_omits_empty_headings_and_prints_hint() {
     let file = fixture("unsafe.rs");
     let output = run(&["route", "--file", path_arg(&file)]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let text = stdout(&output);
@@ -390,7 +377,7 @@ fn text_output_orders_sections_omits_empty_headings_and_prints_hint() {
 
     let lib_repo = fixture("lib-crate");
     let lib_output = run(&["route", "--repo", path_arg(&lib_repo)]);
-    assert_eq!(lib_output.status.code(), Some(0));
+    assert_eq!(lib_output.exit_code, 0);
     assert_eq!(stderr(&lib_output), "");
     let lib_text = stdout(&lib_output);
     assert!(!lib_text.contains("## Selected guidelines"));
@@ -415,7 +402,7 @@ fn text_output_orders_sections_omits_empty_headings_and_prints_hint() {
         "--repo",
         path_arg(&bin_repo),
     ]);
-    assert_eq!(combined.status.code(), Some(0));
+    assert_eq!(combined.exit_code, 0);
     assert_eq!(stderr(&combined), "");
     let combined_text = stdout(&combined);
     let g_pos = combined_text
@@ -618,7 +605,7 @@ fn manifest_that_is_not_valid_toml_warns_and_adds_no_signals() {
     );
     dir.write("src/lib.rs", "pub fn ok() {}\n");
     let output = run(&["route", "--file", path_arg(&manifest), "--json"]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
     let warn = stderr(&output);
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
@@ -652,7 +639,7 @@ fn invalid_file_manifest_warning_accumulates_with_other_inputs() {
         path_arg(&good_file),
         "--json",
     ]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
     let warn = stderr(&output);
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
@@ -943,15 +930,6 @@ fn repo_walk_of_this_repository_skips_fixture_crates() {
     );
 }
 
-/// Run `msrust` with `dir` as the working directory.
-fn run_in(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_msrust"))
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("failed to execute msrust binary")
-}
-
 /// Assert that the panicking binary probe crate left no trace in `doc`.
 fn assert_no_binary_probe(doc: &Value) {
     let topic_slugs = slugs(topics(doc));
@@ -980,10 +958,8 @@ fn repo_walk_reads_the_root_manifest_of_a_relative_parent_root() {
     );
     dir.write("a/b/src/lib.rs", "pub unsafe fn inner() {}\n");
 
-    let doc = json_doc(&run_in(
-        &dir.path.join("a/b"),
-        &["route", "--repo", "../..", "--json"],
-    ));
+    let repo = dir.path.join("a/b/../..");
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&repo), "--json"]));
     assert_eq!(slugs(topics(&doc)), ["application-guidelines"]);
     assert_empty(selected(&doc));
 }
@@ -1004,7 +980,7 @@ fn repo_walk_ignores_root_manifest_entries_that_leave_the_repository() {
     );
     dir.write("sub/src/main.rs", "fn main() { panic!(\"escaped\"); }\n");
 
-    let doc = json_doc(&run_in(&dir.path, &["route", "--repo", ".", "--json"]));
+    let doc = json_doc(&run(&["route", "--repo", path_arg(&dir.path), "--json"]));
     assert_baseline(&doc);
     assert_no_binary_probe(&doc);
 }
@@ -1127,7 +1103,7 @@ fn repo_walk_warns_when_the_root_manifest_is_a_broken_symlink() {
     dir.write("vendor/src/main.rs", "fn main() { panic!(\"vendor\"); }\n");
 
     let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
     let warn = stderr(&output);
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
@@ -1198,7 +1174,7 @@ fn repo_walk_warns_when_the_root_manifest_is_too_large() {
     dir.write("vendor/src/main.rs", "fn main() { panic!(\"vendor\"); }\n");
 
     let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
     let warn = stderr(&output);
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
@@ -1233,7 +1209,7 @@ fn repo_walk_warns_when_the_root_manifest_is_not_valid_toml() {
     dir.write("vendor/src/main.rs", "fn main() { panic!(\"vendor\"); }\n");
 
     let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
     let warn = stderr(&output);
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
@@ -1274,7 +1250,7 @@ fn repo_walk_warns_when_a_nested_manifest_is_not_valid_toml_and_continues() {
     dir.write("crates/good/src/lib.rs", "pub unsafe fn good() {}\n");
 
     let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
     let warn = stderr(&output);
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
@@ -1328,7 +1304,7 @@ fn file_and_repo_manifest_warnings_accumulate_without_duplicates() {
         path_arg(&dir.path.join("repo")),
         "--json",
     ]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
     let warn = stderr(&output);
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 2, "expected 2 warning lines, got:\n{warn}");
@@ -1429,7 +1405,7 @@ fn task_reason_m_unsafe_distinguishes_exact_id_from_unsafe_token() {
 #[test]
 fn task_noise_add_cli_flag_selects_no_guidelines_and_prints_note() {
     let text_out = run(&["route", "--task", "add a CLI flag"]);
-    assert_eq!(text_out.status.code(), Some(0));
+    assert_eq!(text_out.exit_code, 0);
     let warn = stderr(&text_out);
     assert_eq!(warn, "msrust route: no guidelines match the task\n");
     let text = stdout(&text_out);
@@ -1440,7 +1416,7 @@ fn task_noise_add_cli_flag_selects_no_guidelines_and_prints_note() {
     assert!(!text.contains("M-TEST-UTIL"));
 
     let json_out = run(&["route", "--task", "add a CLI flag", "--json"]);
-    assert_eq!(json_out.status.code(), Some(0));
+    assert_eq!(json_out.exit_code, 0);
     assert_eq!(
         stderr(&json_out),
         "msrust route: no guidelines match the task\n"
@@ -1461,7 +1437,7 @@ fn task_noise_generic_verbs_and_filler_select_no_guidelines() {
         "   ",
     ] {
         let output = run(&["route", "--task", task]);
-        assert_eq!(output.status.code(), Some(0), "task: {task:?}");
+        assert_eq!(output.exit_code, 0, "task: {task:?}");
         assert_eq!(
             stderr(&output),
             "msrust route: no guidelines match the task\n",
@@ -1484,7 +1460,7 @@ fn task_noise_joined_and_inflected_stop_words_select_no_guidelines() {
         "get the parser working",
     ] {
         let output = run(&["route", "--task", task, "--json"]);
-        assert_eq!(output.status.code(), Some(0), "task: {task:?}");
+        assert_eq!(output.exit_code, 0, "task: {task:?}");
         assert_eq!(
             stderr(&output),
             "msrust route: no guidelines match the task\n",
@@ -1902,27 +1878,17 @@ fn multiple_file_flags_combine_signals() {
 #[test]
 fn readme_route_examples_succeed() {
     let task_repo = run(&["route", "--task", "write a proc macro", "--repo", "."]);
-    assert_eq!(
-        task_repo.status.code(),
-        Some(0),
-        "stderr: {}",
-        stderr(&task_repo)
-    );
+    assert_eq!(task_repo.exit_code, 0, "stderr: {}", stderr(&task_repo));
     assert!(stdout(&task_repo).contains("## Selected guidelines"));
     assert!(stdout(&task_repo).contains("## Selected topics"));
     assert!(stdout(&task_repo).contains("## Baseline"));
 
     let file = run(&["route", "--file", "src/lib.rs"]);
-    assert_eq!(file.status.code(), Some(0), "stderr: {}", stderr(&file));
+    assert_eq!(file.exit_code, 0, "stderr: {}", stderr(&file));
     assert!(stdout(&file).contains("## Baseline"));
 
     let expanded = run(&["route", "--repo", ".", "--expand"]);
-    assert_eq!(
-        expanded.status.code(),
-        Some(0),
-        "stderr: {}",
-        stderr(&expanded)
-    );
+    assert_eq!(expanded.exit_code, 0, "stderr: {}", stderr(&expanded));
     assert!(stdout(&expanded).contains("## Selected guidelines"));
     assert!(!stdout(&expanded).contains("## Selected topics"));
     assert!(stdout(&expanded).contains("## Baseline"));
@@ -1936,17 +1902,17 @@ fn missing_or_invalid_paths_exit_one_and_name_the_path() {
     let plain_file = dir.write("plain.rs", "pub fn ok() {}\n");
 
     let file_out = run(&["route", "--file", path_arg(&missing_file)]);
-    assert_eq!(file_out.status.code(), Some(1));
+    assert_eq!(file_out.exit_code, 1);
     assert_eq!(stdout(&file_out), "");
     assert!(stderr(&file_out).contains(path_arg(&missing_file)));
 
     let repo_out = run(&["route", "--repo", path_arg(&missing_repo)]);
-    assert_eq!(repo_out.status.code(), Some(1));
+    assert_eq!(repo_out.exit_code, 1);
     assert_eq!(stdout(&repo_out), "");
     assert!(stderr(&repo_out).contains(path_arg(&missing_repo)));
 
     let not_dir = run(&["route", "--repo", path_arg(&plain_file)]);
-    assert_eq!(not_dir.status.code(), Some(1));
+    assert_eq!(not_dir.exit_code, 1);
     assert_eq!(stdout(&not_dir), "");
     assert!(stderr(&not_dir).contains("not a directory"));
     assert!(stderr(&not_dir).contains(path_arg(&plain_file)));
@@ -1954,7 +1920,7 @@ fn missing_or_invalid_paths_exit_one_and_name_the_path() {
     let non_utf8 = dir.path.join("invalid.rs");
     fs::write(&non_utf8, [0xff, 0xfe, b'\n']).expect("writes non-UTF-8 file");
     let non_utf8_out = run(&["route", "--file", path_arg(&non_utf8)]);
-    assert_eq!(non_utf8_out.status.code(), Some(1));
+    assert_eq!(non_utf8_out.exit_code, 1);
     assert_eq!(stdout(&non_utf8_out), "");
     assert!(stderr(&non_utf8_out).contains(path_arg(&non_utf8)));
 }
@@ -1995,7 +1961,7 @@ fn unreadable_explicit_file_and_repo_root_exit_one_and_name_the_path() {
     let _file_guard = RestoreMode::lock(&unreadable_file, 0o000, 0o600);
 
     let file_out = run(&["route", "--file", path_arg(&unreadable_file)]);
-    assert_eq!(file_out.status.code(), Some(1));
+    assert_eq!(file_out.exit_code, 1);
     assert_eq!(stdout(&file_out), "");
     assert!(
         stderr(&file_out).contains(path_arg(&unreadable_file)),
@@ -2008,7 +1974,7 @@ fn unreadable_explicit_file_and_repo_root_exit_one_and_name_the_path() {
     let _repo_guard = RestoreMode::lock(&unreadable_repo, 0o000, 0o700);
 
     let repo_out = run(&["route", "--repo", path_arg(&unreadable_repo)]);
-    assert_eq!(repo_out.status.code(), Some(1));
+    assert_eq!(repo_out.exit_code, 1);
     assert_eq!(stdout(&repo_out), "");
     assert!(
         stderr(&repo_out).contains(path_arg(&unreadable_repo)),
@@ -2025,7 +1991,7 @@ fn repo_walk_skips_non_utf8_file_with_warning_and_continues() {
     fs::write(&bad, [0xff, 0xfe, b'\n']).expect("writes non-UTF-8 file");
 
     let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
     let warn = stderr(&output);
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 1, "expected one warning line, got:\n{warn}");
@@ -2051,7 +2017,7 @@ fn repo_walk_skips_unreadable_entries_with_warnings_and_continues() {
     let _dir_guard = RestoreMode::lock(&bad_dir, 0o000, 0o700);
 
     let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
     let warn = stderr(&output);
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 3, "expected 3 warning lines, got:\n{warn}");
@@ -2076,12 +2042,12 @@ fn repo_walk_skips_unreadable_entries_with_warnings_and_continues() {
 #[test]
 fn no_inputs_is_a_clap_usage_error_and_help_has_no_color() {
     let none = run(&["route"]);
-    assert_eq!(none.status.code(), Some(2));
+    assert_eq!(none.exit_code, 2);
     assert_eq!(stdout(&none), "");
     assert!(stderr(&none).contains("--task"));
 
     let help = run(&["route", "--help"]);
-    assert_eq!(help.status.code(), Some(0));
+    assert_eq!(help.exit_code, 0);
     assert_eq!(stderr(&help), "");
     let text = stdout(&help);
     for expected in [
@@ -2097,7 +2063,7 @@ fn no_inputs_is_a_clap_usage_error_and_help_has_no_color() {
     assert!(!text.contains('\u{1b}'));
 
     let expand_only = run(&["route", "--expand"]);
-    assert_eq!(expand_only.status.code(), Some(2));
+    assert_eq!(expand_only.exit_code, 2);
     assert_eq!(stdout(&expand_only), "");
     assert!(stderr(&expand_only).contains("--task"));
 }
@@ -2152,13 +2118,13 @@ fn repo_walk_caps_rs_files_at_2000_and_warns_on_stderr() {
 
     // Oversized file beyond the 2000th readable file does not trigger truncation.
     let no_warn = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
-    assert_eq!(no_warn.status.code(), Some(0));
+    assert_eq!(no_warn.exit_code, 0);
     assert_eq!(stderr(&no_warn), "");
 
     // One more normal .rs file triggers the cap warning on stderr.
     dir.write("src/z_extra.rs", "unsafe { }\n");
     let capped = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
-    assert_eq!(capped.status.code(), Some(0));
+    assert_eq!(capped.exit_code, 0);
     assert!(
         stderr(&capped).contains("2000"),
         "expected cap warning, got: {}",

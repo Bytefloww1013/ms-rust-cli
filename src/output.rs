@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::error::CliError;
-use crate::route::{RouteEntry, RouteTopic};
+use crate::route::RouteResult;
 
 /// One section entry returned by `msrust topics`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -97,13 +97,8 @@ pub enum Output {
     Info(InfoEntry),
     /// License text printed by `msrust info --license`.
     License(String),
-    /// Ordered guidelines and topics selected by `msrust route`.
-    Route {
-        /// Selected guideline entries followed by baseline entries.
-        entries: Vec<RouteEntry>,
-        /// Selected topic entries from section-level rules.
-        topics: Vec<RouteTopic>,
-    },
+    /// Guidelines and topics selected by `msrust route`.
+    Route(RouteResult),
 }
 
 impl Output {
@@ -139,9 +134,7 @@ impl Output {
                 }
                 Self::Info(entry) => serde_json::to_string_pretty(entry)?,
                 Self::License(text) => serde_json::to_string_pretty(text)?,
-                Self::Route { entries, topics } => {
-                    serde_json::to_string_pretty(&route_json(entries, topics))?
-                }
+                Self::Route(result) => serde_json::to_string_pretty(result)?,
             };
             Ok(rendered)
         } else {
@@ -154,95 +147,17 @@ impl Output {
                 Self::Written(path) => format!("Wrote agent instructions to {path}"),
                 Self::Info(entry) => render_info(entry),
                 Self::License(text) => text.clone(),
-                Self::Route { entries, topics } => render_route(entries, topics),
+                Self::Route(result) => render_route(result),
             })
         }
     }
 }
 
-#[derive(Serialize)]
-struct RouteJson<'a> {
-    selected: Vec<RouteSelectedJson<'a>>,
-    topics: Vec<RouteTopicJson<'a>>,
-    baseline: Vec<RouteBaselineJson<'a>>,
-}
-
-#[derive(Serialize)]
-struct RouteSelectedJson<'a> {
-    id: &'a str,
-    title: &'a str,
-    why: &'a str,
-    section: &'a str,
-    reasons: &'a [String],
-}
-
-#[derive(Serialize)]
-struct RouteTopicJson<'a> {
-    slug: &'a str,
-    title: &'a str,
-    count: usize,
-    reasons: &'a [String],
-}
-
-#[derive(Serialize)]
-struct RouteBaselineJson<'a> {
-    id: &'a str,
-    title: &'a str,
-    why: &'a str,
-    section: &'a str,
-}
-
-fn route_json<'a>(entries: &'a [RouteEntry], topics: &'a [RouteTopic]) -> RouteJson<'a> {
-    let mut selected = Vec::new();
-    let mut baseline = Vec::new();
-    for entry in entries {
-        if entry.baseline {
-            baseline.push(RouteBaselineJson {
-                id: &entry.id,
-                title: &entry.title,
-                why: &entry.why,
-                section: &entry.section,
-            });
-        } else {
-            selected.push(RouteSelectedJson {
-                id: &entry.id,
-                title: &entry.title,
-                why: &entry.why,
-                section: &entry.section,
-                reasons: &entry.reasons,
-            });
-        }
-    }
-    let topics = topics
-        .iter()
-        .map(|topic| RouteTopicJson {
-            slug: &topic.slug,
-            title: &topic.title,
-            count: topic.count,
-            reasons: &topic.reasons,
-        })
-        .collect();
-    RouteJson {
-        selected,
-        topics,
-        baseline,
-    }
-}
-
-fn render_route(entries: &[RouteEntry], topics: &[RouteTopic]) -> String {
-    let selected = entries
-        .iter()
-        .filter(|entry| !entry.baseline)
-        .collect::<Vec<_>>();
-    let baseline = entries
-        .iter()
-        .filter(|entry| entry.baseline)
-        .collect::<Vec<_>>();
-
+fn render_route(result: &RouteResult) -> String {
     let mut sections = Vec::new();
-    if !selected.is_empty() {
+    if !result.selected.is_empty() {
         let mut lines = Vec::new();
-        for entry in selected {
+        for entry in &result.selected {
             lines.push(format!("- `{}` {}: {}", entry.id, entry.title, entry.why));
             for reason in &entry.reasons {
                 lines.push(format!("  - {reason}"));
@@ -251,9 +166,9 @@ fn render_route(entries: &[RouteEntry], topics: &[RouteTopic]) -> String {
         sections.push(format!("## Selected guidelines\n\n{}", lines.join("\n")));
     }
 
-    if !topics.is_empty() {
+    if !result.topics.is_empty() {
         let mut lines = Vec::new();
-        for topic in topics {
+        for topic in &result.topics {
             let noun = guideline_noun(topic.count);
             lines.push(format!(
                 "- `{}`: {} ({} {noun})",
@@ -266,8 +181,9 @@ fn render_route(entries: &[RouteEntry], topics: &[RouteTopic]) -> String {
         sections.push(format!("## Selected topics\n\n{}", lines.join("\n")));
     }
 
-    if !baseline.is_empty() {
-        let lines = baseline
+    if !result.baseline.is_empty() {
+        let lines = result
+            .baseline
             .iter()
             .map(|entry| format!("- `{}` {}", entry.id, entry.title))
             .collect::<Vec<_>>();

@@ -7,6 +7,8 @@ mod signals;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use serde::Serialize;
+
 use crate::corpus::Corpus;
 use crate::error::CliError;
 use crate::search::task_matches;
@@ -41,8 +43,8 @@ impl RouteRequest {
     }
 }
 
-/// One guideline entry returned by routing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One selected guideline entry returned by routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RouteEntry {
     /// Normalized guideline id, such as `M-UNSAFE`.
     pub id: String,
@@ -52,14 +54,25 @@ pub struct RouteEntry {
     pub why: String,
     /// Slug of the section that contains the guideline.
     pub section: String,
-    /// Every reason the guideline was selected; empty for baseline entries.
+    /// Every reason the guideline was selected.
     pub reasons: Vec<String>,
-    /// Whether the entry is a universal baseline guideline.
-    pub baseline: bool,
+}
+
+/// One baseline guideline entry returned by routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RouteBaseline {
+    /// Normalized guideline id, such as `M-DOCUMENTED-MAGIC`.
+    pub id: String,
+    /// Guideline title from the heading.
+    pub title: String,
+    /// Text inside the guideline's `<why>` tag.
+    pub why: String,
+    /// Slug of the section that contains the guideline.
+    pub section: String,
 }
 
 /// One section entry selected by a section-level routing rule.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RouteTopic {
     /// Lowercase hyphen-separated section slug.
     pub slug: String,
@@ -71,16 +84,20 @@ pub struct RouteTopic {
     pub reasons: Vec<String>,
 }
 
-/// Ordered route entries, selected topics, and scan status.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Selected guidelines, selected topics, baseline guidelines, and scan status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RouteResult {
-    /// Selected entries first, then baseline entries in upstream order.
-    pub entries: Vec<RouteEntry>,
+    /// Selected guidelines ordered by reason count, then upstream order.
+    pub selected: Vec<RouteEntry>,
     /// Selected topics ordered by reason count, then upstream section order.
     pub topics: Vec<RouteTopic>,
+    /// Universal baseline guidelines in upstream order.
+    pub baseline: Vec<RouteBaseline>,
     /// Whether the repository scan hit the `.rs` file limit.
+    #[serde(skip)]
     pub truncated_rs_files: bool,
     /// One-line warnings for unreadable, non-UTF-8, or unparseable inputs.
+    #[serde(skip)]
     pub warnings: Vec<String>,
 }
 
@@ -90,8 +107,8 @@ pub struct RouteResult {
 /// upstream guideline order. By default, rules targeting whole sections produce
 /// `topics` entries sorted by reason count, highest first, then upstream
 /// section order; when `request.expand` is `true`, section rules expand into
-/// `entries` instead and `topics` is empty. Universal guidelines follow as
-/// baseline entries marked `baseline: true`.
+/// `selected` instead and `topics` is empty. Universal guidelines follow in
+/// `baseline`.
 ///
 /// # Errors
 ///
@@ -106,7 +123,7 @@ pub struct RouteResult {
 ///
 /// let request = RouteRequest::new(Some("unsafe".to_owned()), Vec::new(), None);
 /// let result = route(corpus(), &request).expect("task routing succeeds");
-/// assert!(!result.entries.is_empty());
+/// assert!(!result.selected.is_empty());
 /// ```
 pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, CliError> {
     let mut guideline_reasons: HashMap<String, Vec<String>> = HashMap::new();
@@ -132,11 +149,12 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
         &mut guideline_reasons,
         &mut topic_reasons,
     );
-    let entries = build_entries(corpus, &guideline_reasons);
+    let (selected, baseline) = build_entries(corpus, &guideline_reasons);
     let topics = build_topics(corpus, &topic_reasons);
     Ok(RouteResult {
-        entries,
+        selected,
         topics,
+        baseline,
         truncated_rs_files: scanned.truncated_rs_files,
         warnings: scanned.warnings,
     })
@@ -217,8 +235,11 @@ fn build_topics(corpus: &Corpus, reasons: &HashMap<String, Vec<String>>) -> Vec<
     topics.into_iter().map(|(_, topic)| topic).collect()
 }
 
-/// Order selected entries and append universal baseline entries.
-fn build_entries(corpus: &Corpus, reasons: &HashMap<String, Vec<String>>) -> Vec<RouteEntry> {
+/// Order selected entries and collect universal baseline entries.
+fn build_entries(
+    corpus: &Corpus,
+    reasons: &HashMap<String, Vec<String>>,
+) -> (Vec<RouteEntry>, Vec<RouteBaseline>) {
     let mut selected: Vec<(usize, RouteEntry)> = Vec::new();
     for (order, guideline) in corpus.guidelines().enumerate() {
         let Some(entry_reasons) = reasons.get(guideline.id.as_str()) else {
@@ -235,7 +256,6 @@ fn build_entries(corpus: &Corpus, reasons: &HashMap<String, Vec<String>>) -> Vec
                 why: guideline.why.clone(),
                 section: corpus.section_slug(&guideline.section),
                 reasons: entry_reasons.clone(),
-                baseline: false,
             },
         ));
     }
@@ -248,22 +268,21 @@ fn build_entries(corpus: &Corpus, reasons: &HashMap<String, Vec<String>>) -> Vec
             .then_with(|| left.0.cmp(&right.0))
     });
 
-    let mut entries = selected
+    let selected = selected
         .into_iter()
         .map(|(_, entry)| entry)
         .collect::<Vec<_>>();
+    let mut baseline = Vec::new();
     if let Some(section) = corpus.section_by_slug("universal-guidelines") {
         let slug = section.slug();
         for guideline in &section.guidelines {
-            entries.push(RouteEntry {
+            baseline.push(RouteBaseline {
                 id: guideline.id.as_str().to_owned(),
                 title: guideline.title.clone(),
                 why: guideline.why.clone(),
                 section: slug.clone(),
-                reasons: Vec::new(),
-                baseline: true,
             });
         }
     }
-    entries
+    (selected, baseline)
 }

@@ -134,8 +134,103 @@ impl Section {
             return false;
         }
         let slug = self.slug();
-        slug == wanted || slug.strip_suffix("-guidelines") == Some(wanted.as_str())
+        slug == wanted || strip_guidelines_suffix(&slug) == Some(wanted.as_str())
     }
+}
+
+/// Remove one trailing `-guidelines` suffix when the remaining name is not empty.
+fn strip_guidelines_suffix(name: &str) -> Option<&str> {
+    name.strip_suffix("-guidelines")
+        .filter(|stripped| !stripped.is_empty())
+}
+
+/// Maximum number of nearby names shown in a not-found error.
+///
+/// Five keeps stderr concise for agents and humans while still covering common
+/// typos and close section names.
+const MAX_SUGGESTIONS: usize = 5;
+
+/// Quality tier for a suggestion candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchKind {
+    /// The candidate starts with the query.
+    Prefix,
+    /// The candidate contains the query as a substring.
+    Substring,
+    /// The candidate is only near the query by edit distance.
+    Distance,
+}
+
+/// Ranked candidate name for suggestion lookup.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Candidate {
+    match_kind: MatchKind,
+    distance: usize,
+    name: String,
+}
+
+/// Return the name plus its form without a trailing `-guidelines` suffix.
+fn name_forms(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(name).chain(strip_guidelines_suffix(name))
+}
+
+/// Find the best match kind and edit distance across query and name forms.
+fn best_match(wanted: &str, candidate: &str) -> (MatchKind, usize) {
+    let mut best = (MatchKind::Distance, usize::MAX);
+    for wanted in name_forms(wanted) {
+        for candidate in name_forms(candidate) {
+            let distance = edit_distance(wanted, candidate);
+            let kind = if !wanted.is_empty() && candidate.starts_with(wanted) {
+                MatchKind::Prefix
+            } else if !wanted.is_empty() && candidate.contains(wanted) {
+                MatchKind::Substring
+            } else {
+                MatchKind::Distance
+            };
+            if (kind, distance) < best {
+                best = (kind, distance);
+            }
+        }
+    }
+    best
+}
+
+/// Compute the Levenshtein distance between two strings.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0; right.len() + 1];
+    for (left_index, left_char) in left.iter().enumerate() {
+        current[0] = left_index + 1;
+        for (right_index, right_char) in right.iter().enumerate() {
+            let substitution = usize::from(left_char != right_char);
+            current[right_index + 1] = (current[right_index] + 1)
+                .min(previous[right_index + 1] + 1)
+                .min(previous[right_index] + substitution);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
+/// Rank names by match kind, edit distance, then name.
+fn rank_names(names: impl Iterator<Item = String>, query: &str) -> Vec<String> {
+    let wanted = query.trim().to_lowercase();
+    let mut candidates: Vec<Candidate> = names
+        .map(|name| {
+            let lower = name.to_lowercase();
+            let (match_kind, distance) = best_match(&wanted, &lower);
+            Candidate {
+                match_kind,
+                distance,
+                name,
+            }
+        })
+        .collect();
+    candidates.sort();
+    candidates.truncate(MAX_SUGGESTIONS);
+    candidates.into_iter().map(|item| item.name).collect()
 }
 
 /// Parsed guidelines organized into sections with lookup by id.
@@ -247,6 +342,21 @@ impl Corpus {
         let key = GuidelineId::parse(id)?;
         let &(section_idx, guideline_idx) = self.index.get(&key)?;
         Some(&self.sections[section_idx].guidelines[guideline_idx])
+    }
+
+    /// Return up to five nearest guideline ids and section slugs for `query`.
+    pub(crate) fn suggestions(&self, query: &str) -> Vec<String> {
+        rank_names(
+            self.guidelines()
+                .map(|guideline| guideline.id.as_str().to_owned())
+                .chain(self.sections().iter().map(Section::slug)),
+            query,
+        )
+    }
+
+    /// Return up to five nearest section slugs for `query`.
+    pub(crate) fn topic_suggestions(&self, query: &str) -> Vec<String> {
+        rank_names(self.sections().iter().map(Section::slug), query)
     }
 }
 
@@ -533,7 +643,7 @@ fn extract_tag(line: &str, tag: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::FenceState;
+    use super::{FenceState, MAX_SUGGESTIONS, corpus};
 
     #[test]
     fn fence_state_accepts_four_spaces_after_blockquote_marker() {
@@ -544,5 +654,61 @@ mod tests {
         assert!(!fence.is_fenced(">    > after"));
         assert!(!fence.is_fenced("## After (M-AFTER) { #M-AFTER }"));
         assert!(!fence.is_fenced(">     > ```rust"));
+    }
+
+    #[test]
+    fn suggestions_rank_prefix_matches_before_fuzzy_ids() {
+        let ranked = corpus().suggestions("libraries");
+        assert_eq!(
+            ranked,
+            [
+                "libraries-ux-guidelines",
+                "libraries-building-guidelines",
+                "libraries-resilience-guidelines",
+                "libraries-interoperability-guidelines",
+                "library-guidelines",
+            ]
+        );
+    }
+
+    #[test]
+    fn suggestions_compare_topic_slugs_without_guidelines_suffix() {
+        let ranked = corpus().suggestions("safety-guidelines");
+        assert_eq!(ranked.first().map(String::as_str), Some("safety"));
+        assert_eq!(corpus().suggestions("  safety-guidelines  "), ranked);
+    }
+
+    #[test]
+    fn suggestions_rank_substring_matches_before_fuzzy_names() {
+        let ranked = corpus().suggestions("resil");
+        assert_eq!(
+            ranked.first().map(String::as_str),
+            Some("libraries-resilience-guidelines")
+        );
+    }
+
+    #[test]
+    fn suggestions_keep_known_typo_rankings() {
+        assert_eq!(
+            corpus()
+                .suggestions("M-APP-EROR")
+                .first()
+                .map(String::as_str),
+            Some("M-APP-ERROR")
+        );
+        assert_eq!(
+            corpus()
+                .suggestions("universal-guides")
+                .first()
+                .map(String::as_str),
+            Some("universal-guidelines")
+        );
+        assert!(
+            corpus()
+                .suggestions("M-NOPE")
+                .iter()
+                .any(|name| name == "M-OOBE")
+        );
+        assert_eq!(corpus().suggestions("M-NOPE").len(), MAX_SUGGESTIONS);
     }
 }

@@ -1,30 +1,17 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use clap::CommandFactory;
 use ms_rust_cli::cli::Cli;
+
+mod common;
+use common::{run, stderr, stdout};
 
 /// Subcommands named in the agents block.
 const BLOCK_COMMANDS: &[&str] = &[
     "agents", "info", "list", "route", "search", "show", "topics",
 ];
-
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_msrust"))
-        .args(args)
-        .output()
-        .expect("failed to execute msrust binary")
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
-}
 
 fn path_arg(path: &Path) -> &str {
     path.to_str().expect("test path is UTF-8")
@@ -68,7 +55,7 @@ impl Drop for TestDir {
 #[test]
 fn agents_prints_the_block_with_every_required_instruction() {
     let output = run(&["agents"]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let block = stdout(&output);
@@ -90,7 +77,7 @@ fn agents_prints_the_block_with_every_required_instruction() {
 #[test]
 fn block_names_only_real_subcommands() {
     let output = run(&["agents"]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     let block = stdout(&output);
 
     let named = block_commands(&block);
@@ -122,7 +109,7 @@ fn block_names_only_real_subcommands() {
 #[test]
 fn agents_help_gives_an_example_without_color() {
     let output = run(&["agents", "--help"]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let text = stdout(&output);
@@ -138,7 +125,7 @@ fn agents_write_creates_missing_file_and_is_idempotent() {
     let path = path_arg(&file);
 
     let first = run(&["agents", "--write", path]);
-    assert_eq!(first.status.code(), Some(0));
+    assert_eq!(first.exit_code, 0);
     assert_eq!(stderr(&first), "");
     assert_eq!(
         stdout(&first),
@@ -158,7 +145,7 @@ fn agents_write_creates_missing_file_and_is_idempotent() {
     assert_eq!(fs::read_dir(&dir.path).expect("reads test dir").count(), 1);
 
     let second = run(&["agents", "--write", path]);
-    assert_eq!(second.status.code(), Some(0));
+    assert_eq!(second.exit_code, 0);
     assert_eq!(stderr(&second), "");
     assert_eq!(
         stdout(&second),
@@ -174,7 +161,7 @@ fn agents_write_json_reports_written_path() {
     let path = path_arg(&file);
 
     let output = run(&["agents", "--write", path, "--json"]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let document: serde_json::Value =
@@ -200,7 +187,7 @@ fn agents_write_appends_block_after_existing_bytes() {
     fs::write(&file, &original).expect("writes seed file");
 
     let output = run(&["agents", "--write", path_arg(&file)]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let after_first = fs::read(&file).expect("reads appended file");
@@ -211,7 +198,7 @@ fn agents_write_appends_block_after_existing_bytes() {
     assert!(text.ends_with("<!-- msrust:end -->\n"));
 
     let second = run(&["agents", "--write", path_arg(&file)]);
-    assert_eq!(second.status.code(), Some(0));
+    assert_eq!(second.exit_code, 0);
     assert_eq!(
         fs::read(&file).expect("reads file after second write"),
         after_first
@@ -226,7 +213,7 @@ fn agents_write_appends_block_without_trailing_newline() {
     fs::write(&file, &original).expect("writes seed file");
 
     let output = run(&["agents", "--write", path_arg(&file)]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     let after = fs::read(&file).expect("reads appended file");
     assert!(after.starts_with(&original));
     let remainder = String::from_utf8(after[original.len()..].to_vec()).expect("UTF-8");
@@ -247,7 +234,7 @@ fn agents_write_replaces_old_block_and_preserves_outside_bytes() {
     fs::write(&file, &original).expect("writes seed file");
 
     let output = run(&["agents", "--write", path_arg(&file)]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let block = stdout(&run(&["agents"]));
@@ -264,7 +251,7 @@ fn agents_write_replaces_old_block_and_preserves_outside_bytes() {
     assert_eq!(after_first, expected);
 
     let second = run(&["agents", "--write", path_arg(&file)]);
-    assert_eq!(second.status.code(), Some(0));
+    assert_eq!(second.exit_code, 0);
     assert_eq!(
         fs::read(&file).expect("reads file after second write"),
         after_first
@@ -279,7 +266,7 @@ fn agents_write_rejects_unmatched_markers_without_changing_file() {
     fs::write(&file, &original).expect("writes seed file");
 
     let output = run(&["agents", "--write", path_arg(&file)]);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.exit_code, 1);
     assert_eq!(stdout(&output), "");
     assert!(stderr(&output).contains("start marker has no end marker"));
     assert_eq!(fs::read(&file).expect("reads unchanged file"), original);
@@ -287,7 +274,7 @@ fn agents_write_rejects_unmatched_markers_without_changing_file() {
 
 fn assert_write_rejected(file: &Path, original: &[u8], expected_error: &str) {
     let output = run(&["agents", "--write", path_arg(file)]);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.exit_code, 1);
     assert_eq!(stdout(&output), "");
     let error = stderr(&output);
     assert!(error.contains(expected_error), "stderr: {error}");
@@ -303,7 +290,7 @@ fn agents_write_ignores_inline_backticked_markers() {
     fs::write(&file, &original).expect("writes seed file");
 
     let output = run(&["agents", "--write", path_arg(&file)]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let after = fs::read(&file).expect("reads updated file");
@@ -374,7 +361,7 @@ fn agents_write_updates_symlink_target_and_keeps_symlink() {
     symlink("AGENTS.md", &link).expect("creates symlink");
 
     let output = run(&["agents", "--write", path_arg(&link)]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
     assert_eq!(
         stdout(&output),
@@ -404,7 +391,7 @@ fn agents_write_rejects_broken_symlink_without_touching_it() {
     symlink("missing-target.md", &link).expect("creates broken symlink");
 
     let output = run(&["agents", "--write", path_arg(&link)]);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.exit_code, 1);
     assert_eq!(stdout(&output), "");
     let error = stderr(&output);
     assert!(error.contains("cannot resolve symlink"), "stderr: {error}");
@@ -433,7 +420,7 @@ fn agents_write_preserves_existing_file_permissions() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("sets permissions");
 
     let output = run(&["agents", "--write", path_arg(&file)]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let mode = fs::metadata(&file)
@@ -452,7 +439,7 @@ fn agents_write_appends_after_crlf_blank_line_without_extra_separator() {
     fs::write(&file, &original).expect("writes seed file");
 
     let output = run(&["agents", "--write", path_arg(&file)]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     let after = fs::read(&file).expect("reads appended file");
     assert!(after.starts_with(&original));
     let remainder =

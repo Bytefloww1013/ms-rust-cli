@@ -14,6 +14,10 @@ Rust CLI project. Stack: rust (cargo).
 - Stop and confirm before any destructive or irreversible step.
 - Run `bash scripts/verify.sh` before finishing any change.
 
+## CodeGraph
+
+When `.codegraph/` exists at the repo root, use the `codegraph_explore` MCP tool (or `codegraph explore "<query>"` via shell) before `rg`/grep or reading files to locate symbols, trace call paths, check callers/blast radius, or read symbol/file source. Read non-indexed files (Markdown, TOML, JSON) directly.
+
 ## Agent skills
 
 ### Issue tracker

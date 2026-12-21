@@ -8,19 +8,32 @@ This is an independent tool. Microsoft did not write it and does not endorse it.
 
 ## Install
 
-Install the binary with Rust 1.89 or later. The last argument names the
-package, because the test fixtures in the repository are packages too:
+Install `msrust` with Rust 1.89 or later. The final argument names the package,
+because the test fixtures in the repository are packages too:
 
 ```bash
 cargo install --locked --git https://github.com/Bytefloww1013/ms-rust-cli ms-rust-cli
 ```
 
-Then check the embedded guidelines with `msrust info`.
+Add `--force` to replace an existing install. Make sure Cargo's `bin` directory
+is on your `PATH`, then verify the embedded guidelines:
 
-## Commands
+```bash
+msrust info
+```
 
-Add `--json` to any command to print one JSON document instead of Markdown
-text.
+## Usage
+
+Run `msrust route` before you write or review Rust code, then read the
+selected guidelines with `msrust show`:
+
+1. Route a task, a source file, or a repository: `msrust route --task "add error handling" --repo .`
+2. Read each selected guideline in full: `msrust show M-APP-ERROR`
+3. Browse a selected topic: `msrust list --topic universal`, or print all of its guidelines with `msrust show universal`
+4. Search for anything else: `msrust search error --limit 5`
+
+Add the global `--json` flag to any command (except `msrust info --license`) to
+print one JSON document instead of Markdown text.
 
 ### `msrust topics`
 
@@ -32,8 +45,8 @@ msrust topics
 
 ### `msrust list`
 
-List guideline ids, titles, and why text. Pass `--topic` to limit the list to
-one section slug.
+List guideline ids, titles, and why text. Pass `--topic <SLUG>` to limit the
+list to one section slug.
 
 ```bash
 msrust list --topic universal
@@ -41,47 +54,65 @@ msrust list --topic universal
 
 ### `msrust show`
 
-Print one guideline by id, or every guideline in a topic slug.
+Print one or more guidelines by id, or every guideline in a topic slug. Repeat
+the positional argument to print several items in one call.
 
 ```bash
 msrust show M-APP-ERROR
+msrust show M-APP-ERROR M-PANIC-ON-BUG
+msrust show universal
 ```
 
 ### `msrust route`
 
 Select the guidelines and topics that apply to a task, source file, or
-repository. Output groups three lists: selected guidelines (task hits and
-guideline-specific rules), selected topics (whole sections matched by a rule,
-with guideline counts), and universal baseline guidelines.
+repository. You must pass at least one of `--task`, `--file`, or `--repo`, and
+you can combine them. Repeat `--file` to scan multiple files.
+
+`msrust route` scans `Cargo.toml` and `.rs` files. A repository scan stops
+reading `.rs` files after 2,000 files and prints a note on stderr. Output groups
+three lists: selected guidelines (task hits and guideline-specific rules),
+selected topics (whole sections matched by a rule, with guideline counts), and
+universal baseline guidelines.
 
 Run `msrust show <ID>` to read a guideline in full, and
 `msrust list --topic <slug>` (or `msrust show <slug>`) to browse a topic. Pass
-`--expand` to expand matched sections into individual guideline entries instead
+`--expand` to turn matched sections into individual guideline entries instead
 of listing them as topics.
 
 ```bash
 msrust route --task "<what you are about to do>" --repo .
-msrust route --file src/lib.rs
+msrust route --file src/lib.rs --file Cargo.toml
 msrust route --repo . --expand
 ```
 
 ### `msrust search`
 
-Find guidelines that answer a question. Pass `--full` to print the matching
-guideline text.
+Rank guidelines by relevance to a query. Pass `--limit <N>` to cap the number
+of hits (default `10`, minimum `1`). Pass `--topic <SLUG>` to search one
+section, and pass `--full` to include each matching guideline's full Markdown
+body.
 
 ```bash
 msrust search <words>
+msrust search <words> --limit 5 --topic universal
 msrust search <words> --full
 ```
 
 ### `msrust agents`
 
 Print the instruction block for an `AGENTS.md` or `CLAUDE.md` file. Pass
-`--write` to place the block between `<!-- msrust:start -->` and
-`<!-- msrust:end -->` markers in a file. A file without markers gets the block
-appended. A file with an old block keeps its text outside the markers. A
-missing file is created. `--write` prints a confirmation naming the file.
+`--write <FILE>` to place the block between `<!-- msrust:start -->` and
+`<!-- msrust:end -->` markers in a file.
+
+- If the file does not exist, `msrust agents --write` creates it.
+- If the file has no markers, the command appends the block.
+- If the file has one valid marker pair, the command replaces the text between
+  the markers and keeps all text outside them.
+- If the markers are duplicated, missing a partner, or out of order, the
+  command leaves the file unchanged and exits with code `1`.
+
+On success, `--write` prints `Wrote agent instructions to <FILE>`.
 
 ```bash
 msrust agents
@@ -92,7 +123,7 @@ msrust agents --write AGENTS.md
 
 Print the tool version, the SHA-256 digest of the embedded guidelines, and the
 upstream generation date. Pass `--license` to print Microsoft's MIT license for
-the guidelines.
+the guidelines. `--license` cannot be combined with `--json`.
 
 ```bash
 msrust info
@@ -102,25 +133,30 @@ msrust info --license
 
 ## JSON contract
 
-Every command accepts `--json` and prints one JSON document to stdout. `agents`
-prints the Markdown block as a JSON string, and `agents --write <file>` prints
-an object `{"written": string}`. `info --license` conflicts with `--json`.
+Every command except `msrust info --license` accepts `--json` and prints one
+pretty-printed JSON document to stdout. `msrust agents` prints the Markdown
+block as a JSON string, and `msrust agents --write <file>` prints
+`{"written": string}`.
 
-The data commands use these object fields:
+The data commands use these shapes:
 
 - `topics`: an array of `{"slug": string, "title": string, "count": integer}`.
 - `list`: an array of `{"id": string, "title": string, "section": string, "why": string}`.
 - `show`: an array of `{"id": string, "title": string, "section": string, "why": string, "version": string | null, "body": string}`.
+- `search`: an array of `{"id": string, "title": string, "section": string, "why": string, "score": number, "body"?: string}`. The `body` field appears only when you pass `--full`.
 - `info`: an object `{"version": string, "guidelines_sha256": string, "guidelines_date": string}`.
 - `route`: an object `{"selected": [{"id": string, "title": string, "why": string, "section": string, "reasons": [string]}], "topics": [{"slug": string, "title": string, "count": integer, "reasons": [string]}], "baseline": [{"id": string, "title": string, "why": string, "section": string}]}`.
 
-`search` also accepts `--json` and prints one JSON document.
-
 ## Exit codes
 
-- `0`: the command succeeded. An empty text result prints a note on stderr, and an empty JSON result prints `[]`.
-- `1`: a not-found lookup, a file read or write error, or a JSON rendering error.
-- `2`: a usage error, such as an unknown flag, a missing argument, or no subcommand.
+- `0`: the command succeeded. If a text command other than `search` returns no
+  entries, it prints a note on stderr. With `--json`, an empty list prints
+  `[]`. A task-only `route` with no task matches prints a note on stderr,
+  prints the baseline guidelines, and still exits `0`.
+- `1`: a not-found lookup, a `search` query with no hits, a file read or write
+  error, a marker error in `agents --write`, or a JSON rendering error.
+- `2`: a usage error, such as an unknown flag, a missing argument, `--json`
+  with `info --license`, or no subcommand.
 
 ## Compared with a skill file
 
@@ -145,8 +181,8 @@ Check for upstream drift without changing files:
 bash scripts/update_guidelines.sh --check
 ```
 
-The check exits 0 on a match, 1 on drift and 2 when the download fails, the
-download is empty, the hash tool fails or the script gets a usage error.
+The check exits `0` on a match, `1` on drift, and `2` when the download fails,
+the download is empty, the hash tool fails, or the script gets a usage error.
 
 The [guidelines-drift workflow](.github/workflows/guidelines-drift.yml) runs the
 check weekly and on manual dispatch. It fails when the copy has drifted.

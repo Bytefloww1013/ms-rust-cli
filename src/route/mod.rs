@@ -915,8 +915,9 @@ fn scan_root_manifest(root: &Path, state: &mut RepoSignals) -> Option<RootManife
             }
             Err(error) => {
                 state.warnings.push(format!(
-                    "skipped nested packages: {}",
-                    manifest_parse_warning(&path, &error)
+                    "cannot parse root manifest {}: {}; skipped its signals and nested packages",
+                    path.display(),
+                    error.message().replace('\n', " ")
                 ));
                 RepoScope::empty(root, real_root)
             }
@@ -939,14 +940,14 @@ fn root_manifest_text(path: &Path, warnings: &mut Vec<String>) -> Option<String>
         Ok(Some(text)) => Some(text),
         Ok(None) => {
             warnings.push(format!(
-                "skipped nested packages: {} is larger than {MAX_FILE_BYTES} bytes",
+                "cannot read root manifest {}: larger than {MAX_FILE_BYTES} bytes; skipped its signals and nested packages",
                 path.display()
             ));
             None
         }
         Err(error) => {
             warnings.push(format!(
-                "skipped nested packages: cannot read {}: {error}",
+                "cannot read root manifest {}: {error}; skipped its signals and nested packages",
                 path.display()
             ));
             None
@@ -1610,6 +1611,81 @@ patched = { path = "patched" }
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("crates/[a"), "{warnings:?}");
         assert!(includes(&bad_glob, "crates/b"));
+    }
+
+    #[test]
+    fn root_manifest_warnings_name_the_failure_path_and_skipped_signals_and_nested_packages() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use super::{MAX_FILE_BYTES, RepoSignals, root_manifest_text, scan_root_manifest};
+
+        fn assert_root_warning(warning: &str, path: &Path, cause: &str) {
+            assert_eq!(warning.lines().count(), 1, "{warning}");
+            assert!(
+                warning.starts_with("cannot "),
+                "warning must lead with the root manifest failure: {warning}"
+            );
+            assert!(warning.contains("root manifest"), "{warning}");
+            assert!(warning.contains(&path.display().to_string()), "{warning}");
+            assert!(warning.contains(cause), "{warning}");
+            assert!(
+                warning.contains("skipped its signals and nested packages"),
+                "{warning}"
+            );
+            assert!(
+                !warning.starts_with("skipped nested packages:"),
+                "{warning}"
+            );
+        }
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock is after the Unix epoch")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "msrust-root-manifest-warning-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).expect("creates test directory");
+
+        let missing = base.join("missing-Cargo.toml");
+        let mut warnings = Vec::new();
+        assert!(root_manifest_text(&missing, &mut warnings).is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_root_warning(&warnings[0], &missing, "cannot read");
+
+        let oversized = base.join("oversized-Cargo.toml");
+        fs::write(&oversized, vec![b'#'; (MAX_FILE_BYTES + 1) as usize])
+            .expect("writes oversized manifest");
+        warnings.clear();
+        assert!(root_manifest_text(&oversized, &mut warnings).is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_root_warning(
+            &warnings[0],
+            &oversized,
+            &format!("larger than {MAX_FILE_BYTES} bytes"),
+        );
+
+        let invalid_root = base.join("invalid-repo");
+        fs::create_dir_all(&invalid_root).expect("creates invalid root");
+        let invalid_manifest = invalid_root.join("Cargo.toml");
+        fs::write(
+            &invalid_manifest,
+            "[package]\nname = \"root\"\n\n[dependencies\n",
+        )
+        .expect("writes invalid root manifest");
+        let mut state = RepoSignals {
+            signals: Vec::new(),
+            rs_files: 0,
+            truncated: false,
+            warnings: Vec::new(),
+        };
+        assert!(scan_root_manifest(&invalid_root, &mut state).is_some());
+        assert_eq!(state.warnings.len(), 1, "{:?}", state.warnings);
+        assert_root_warning(&state.warnings[0], &invalid_manifest, "cannot parse");
+
+        fs::remove_dir_all(&base).expect("removes test directory");
     }
 }
 

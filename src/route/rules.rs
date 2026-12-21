@@ -9,7 +9,7 @@ pub(crate) enum Signal {
     Ffi,
     /// A `macro_rules!` definition in source.
     MacroRules,
-    /// A `proc-macro = true` entry in a manifest.
+    /// A `proc-macro = true` entry or `crate-type = ["proc-macro"]` in a manifest.
     ProcMacro,
     /// An `async fn` or `.await` in source.
     Async,
@@ -77,7 +77,7 @@ pub(crate) static RULES: &[Rule] = &[
     Rule {
         signal: Signal::ProcMacro,
         targets: &[Target::Section("macros-guidelines")],
-        reason: "`proc-macro = true` declares a procedural macro crate",
+        reason: r#"`proc-macro = true` or `crate-type = ["proc-macro"]` declares a procedural macro crate"#,
     },
     Rule {
         signal: Signal::Async,

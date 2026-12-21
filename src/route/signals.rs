@@ -1,125 +1,177 @@
 //! Pure signal detectors over Rust source text.
 
-use std::ops::Range;
-
 use super::rules::Signal;
 
 /// Return every source signal present in the code of Rust source text.
 ///
-/// Every check reads the output of [`blank_comments_and_literals`], so words
-/// in comments and literals never count as code.
+/// Comments, literals, and lifetimes never count as code. The source is lexed
+/// once into tokens, and every source signal is matched over that token stream.
 pub(crate) fn source_signals(text: &str) -> Vec<Signal> {
-    let code = blank_comments_and_literals(text);
-    let text = code.as_str();
-    let mut signals = Vec::new();
-    if has_unsafe(text) {
-        signals.push(Signal::UnsafeCode);
-    }
-    if has_ffi(text) {
-        signals.push(Signal::Ffi);
-    }
-    if has_macro_rules(text) {
-        signals.push(Signal::MacroRules);
-    }
-    if has_async(text) {
-        signals.push(Signal::Async);
-    }
-    if has_panic(text) {
-        signals.push(Signal::Panic);
-    }
-    if has_statics(text) {
-        signals.push(Signal::Statics);
-    }
-    if has_test_attribute(text) {
-        signals.push(Signal::TestAttribute);
-    }
-    signals
+    let tokens: Vec<Token<'_>> = TokenIter::new(text).collect();
+    match_signals(&tokens).into_signals()
 }
 
-/// Return Rust source with comments and the contents of literals blanked out.
-///
-/// Each blanked byte becomes a space and each newline stays, so tokens never
-/// merge. Quotes and literal prefixes stay. A string right after the `extern`
-/// keyword stays whole, so the ABI name in `extern "C"` still reads as code.
-fn blank_comments_and_literals(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut code = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let rest = &bytes[index..];
-        index = if rest.starts_with(b"//") {
-            let end = line_end(bytes, index);
-            push_blank(&mut code, &bytes[index..end]);
-            end
-        } else if rest.starts_with(b"/*") {
-            let end = block_comment_end(bytes, index);
-            push_blank(&mut code, &bytes[index..end]);
-            end
-        } else if rest[0] == b'"' {
-            let (content_end, end) = quoted_literal_end(bytes, index);
-            if follows_extern_keyword(&code) {
-                code.push_str(&text[index..end]);
-            } else {
-                push_literal(&mut code, text, index, index + 1..content_end, end);
+/// Signals found while matching a token stream, stored as bits in a `u8`.
+#[derive(Debug, Default)]
+struct Found(u8);
+
+impl Found {
+    /// An `unsafe` block or item.
+    const UNSAFE_CODE: u8 = 1 << 0;
+    /// An FFI marker such as `extern "C"`, `no_mangle`, or `repr(C)`.
+    const FFI: u8 = 1 << 1;
+    /// A `macro_rules!` definition.
+    const MACRO_RULES: u8 = 1 << 2;
+    /// An `async fn` or `.await`.
+    const ASYNC: u8 = 1 << 3;
+    /// A `panic!`, `unwrap(`, or `expect(` call.
+    const PANIC: u8 = 1 << 4;
+    /// A `static mut`, `thread_local!`, or `lazy_static!` item.
+    const STATICS: u8 = 1 << 5;
+    /// A `#[test]` or `#[cfg(test)]` attribute.
+    const TEST_ATTRIBUTE: u8 = 1 << 6;
+
+    /// Mark one signal bit.
+    fn mark(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    /// Return `true` when `bit` is set.
+    fn has(&self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+
+    /// Return every set signal in output order.
+    fn into_signals(self) -> Vec<Signal> {
+        [
+            (Self::UNSAFE_CODE, Signal::UnsafeCode),
+            (Self::FFI, Signal::Ffi),
+            (Self::MACRO_RULES, Signal::MacroRules),
+            (Self::ASYNC, Signal::Async),
+            (Self::PANIC, Signal::Panic),
+            (Self::STATICS, Signal::Statics),
+            (Self::TEST_ATTRIBUTE, Signal::TestAttribute),
+        ]
+        .into_iter()
+        .filter_map(|(bit, signal)| self.has(bit).then_some(signal))
+        .collect()
+    }
+}
+
+/// One Rust token that source signal matching can observe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Token<'a> {
+    /// An identifier or keyword; raw identifiers keep their `r#` prefix.
+    Ident(&'a str),
+    /// A lifetime or label, such as `'a` or `'static`.
+    Lifetime,
+    /// The contents of a string literal, without its quotes or raw hashes.
+    StringLit(&'a str),
+    /// One punctuation character.
+    Punct(char),
+}
+
+/// A single-pass iterator over the Rust tokens of source text.
+struct TokenIter<'a> {
+    /// Source text being scanned.
+    text: &'a str,
+    /// Byte offset of the next token or skipped item.
+    index: usize,
+}
+
+impl<'a> TokenIter<'a> {
+    /// Create a token iterator at the start of `text`.
+    fn new(text: &'a str) -> Self {
+        Self { text, index: 0 }
+    }
+}
+
+impl<'a> Iterator for TokenIter<'a> {
+    type Item = Token<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let text = self.text;
+            let rest = text.get(self.index..)?;
+            let ch = rest.chars().next()?;
+            if ch.is_whitespace() {
+                self.index += ch.len_utf8();
+                continue;
             }
-            end
-        } else if rest[0] == b'\'' {
-            if let Some(close) = char_literal_close(text, index) {
-                push_literal(&mut code, text, index, index + 1..close, close + 1);
-                close + 1
-            } else {
-                code.push('\'');
-                index + 1
+            if rest.starts_with("//") {
+                self.index = line_end(text, self.index);
+                continue;
             }
-        } else if is_ident_byte(rest[0]) {
-            let word_end = index + rest.iter().take_while(|&&byte| is_ident_byte(byte)).count();
-            code.push_str(&text[index..word_end]);
-            if let Some((content, end)) = raw_string_bounds(text, index, word_end) {
-                push_literal(&mut code, text, word_end, content, end);
-                end
-            } else {
-                word_end
+            if rest.starts_with("/*") {
+                self.index = block_comment_end(text, self.index);
+                continue;
             }
-        } else {
-            let end = rest[1..]
-                .iter()
-                .position(|&byte| matches!(byte, b'/' | b'"' | b'\'') || is_ident_byte(byte))
-                .map_or(bytes.len(), |offset| index + 1 + offset);
-            code.push_str(&text[index..end]);
-            end
-        };
+            if ch == '"' {
+                let (content, end) = string_literal_bounds(text, self.index);
+                self.index = end;
+                return Some(Token::StringLit(content));
+            }
+            if let Some((quote, hashes)) = raw_string_prefix(text, self.index) {
+                let (content, end) = raw_string_bounds(text, quote, hashes);
+                let is_str = text.as_bytes().get(self.index) == Some(&b'r');
+                self.index = end;
+                if is_str {
+                    return Some(Token::StringLit(content));
+                }
+                continue;
+            }
+            let bytes = text.as_bytes();
+            if matches!(bytes.get(self.index).copied(), Some(b'b' | b'c'))
+                && bytes.get(self.index + 1) == Some(&b'"')
+            {
+                let (_, end) = string_literal_bounds(text, self.index + 1);
+                self.index = end;
+                continue;
+            }
+            if bytes.get(self.index) == Some(&b'b')
+                && bytes.get(self.index + 1) == Some(&b'\'')
+                && let Some(end) = char_literal_end(text, self.index + 1)
+            {
+                self.index = end;
+                continue;
+            }
+            if ch == '\'' {
+                if let Some(end) = char_literal_end(text, self.index) {
+                    self.index = end;
+                } else {
+                    self.index = lifetime_end(text, self.index);
+                    return Some(Token::Lifetime);
+                }
+                continue;
+            }
+            if ch.is_ascii_digit() {
+                self.index = number_end(text, self.index);
+                continue;
+            }
+            if is_ident_char(ch) {
+                let start = self.index;
+                self.index = ident_end(text, self.index);
+                return Some(Token::Ident(&text[start..self.index]));
+            }
+            self.index += ch.len_utf8();
+            return Some(Token::Punct(ch));
+        }
     }
-    code
 }
 
-/// Push the literal from `start` to `end` with its `content` blanked and its delimiters kept.
-fn push_literal(code: &mut String, text: &str, start: usize, content: Range<usize>, end: usize) {
-    code.push_str(&text[start..content.start]);
-    push_blank(code, &text.as_bytes()[content.clone()]);
-    code.push_str(&text[content.end..end]);
-}
-
-/// Push one space for each byte of `bytes`, keeping newlines.
-fn push_blank(code: &mut String, bytes: &[u8]) {
-    code.extend(
-        bytes
-            .iter()
-            .map(|&byte| if byte == b'\n' { '\n' } else { ' ' }),
-    );
-}
-
-/// Return the index of the newline that ends the line holding `start`, or the text length.
-fn line_end(bytes: &[u8], start: usize) -> usize {
-    bytes[start..]
+/// Return the index of the newline ending the line comment starting at `start`.
+fn line_end(text: &str, start: usize) -> usize {
+    text.as_bytes()[start..]
         .iter()
         .position(|&byte| byte == b'\n')
-        .map_or(bytes.len(), |offset| start + offset)
+        .map_or(text.len(), |offset| start + offset)
 }
 
 /// Return the index just past the block comment opened at `start`, counting nested comments.
 ///
 /// An unterminated comment runs to the end of the text.
-fn block_comment_end(bytes: &[u8], start: usize) -> usize {
+fn block_comment_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
     let mut depth = 0_usize;
     let mut index = start;
     while index < bytes.len() {
@@ -139,223 +191,149 @@ fn block_comment_end(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-/// Return where the contents and the whole of the string opened at `open` end.
+/// Return a string literal's contents and the index just past its closing quote.
 ///
-/// A backslash escapes the next byte. An unterminated string runs to the end of the text.
-fn quoted_literal_end(bytes: &[u8], open: usize) -> (usize, usize) {
-    let mut index = open + 1;
+/// A backslash escapes the next byte. An unterminated string runs to the end of
+/// the text.
+fn string_literal_bounds(text: &str, open: usize) -> (&str, usize) {
+    let bytes = text.as_bytes();
+    let content_start = open + 1;
+    let mut index = content_start;
     while index < bytes.len() {
         match bytes[index] {
             b'\\' => index += 2,
-            b'"' => return (index, index + 1),
+            b'"' => return (&text[content_start..index], index + 1),
             _ => index += 1,
         }
     }
-    (bytes.len(), bytes.len())
+    (&text[content_start..], bytes.len())
 }
 
-/// Return the closing quote of the char literal opened at `open`, or `None` for a lifetime or label.
+/// Return the quote index and hash count of a raw string prefix starting at `start`.
 ///
-/// As in the Rust lexer, a quote starts a char literal when an escape follows
-/// it or when the character after next is a quote: `'a'` is a char and `'a` is
-/// a lifetime. After an escape, the search for the closing quote stops at the
-/// end of the line.
-fn char_literal_close(text: &str, open: usize) -> Option<usize> {
+/// Recognizes `r`, `br`, and `cr` prefixes followed by any number of `#` and a
+/// quote. A raw identifier such as `r#type` returns `None`.
+fn raw_string_prefix(text: &str, start: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
-    let close = if bytes.get(open + 1) == Some(&b'\\') {
-        let escaped_end = open + 3;
-        escaped_end
-            + bytes
-                .get(escaped_end..)?
-                .iter()
-                .position(|&byte| byte == b'\'' || byte == b'\n')?
-    } else {
-        open + 1 + text[open + 1..].chars().next()?.len_utf8()
+    let mut index = match bytes.get(start).copied()? {
+        b'r' => start + 1,
+        b'b' | b'c' if bytes.get(start + 1) == Some(&b'r') => start + 2,
+        _ => return None,
     };
-    (bytes.get(close) == Some(&b'\'')).then_some(close)
+    let hash_start = index;
+    while bytes.get(index).copied() == Some(b'#') {
+        index += 1;
+    }
+    (bytes.get(index).copied() == Some(b'"')).then_some((index, index - hash_start))
 }
 
-/// Return the contents and end of a raw string whose prefix is `text[start..word_end]`.
+/// Return a raw string's contents and the index just past its closing hash sequence.
 ///
-/// The prefix is `r`, `br` or `cr`, then any number of `#` and a quote. The
-/// string ends at the first quote followed by as many `#`. Anything else, such
-/// as the raw identifier `r#type`, returns `None`.
-fn raw_string_bounds(text: &str, start: usize, word_end: usize) -> Option<(Range<usize>, usize)> {
-    if text[..start].chars().next_back().is_some_and(is_ident_char)
-        || !matches!(&text[start..word_end], "r" | "br" | "cr")
-    {
-        return None;
-    }
+/// An unterminated raw string runs to the end of the text.
+fn raw_string_bounds(text: &str, quote: usize, hashes: usize) -> (&str, usize) {
     let bytes = text.as_bytes();
-    let hashes = bytes[word_end..]
-        .iter()
-        .take_while(|&&byte| byte == b'#')
-        .count();
-    let quote = word_end + hashes;
-    if bytes.get(quote) != Some(&b'"') {
-        return None;
-    }
     let content_start = quote + 1;
-    let closing = format!("\"{}", "#".repeat(hashes));
-    Some(match text[content_start..].find(&closing) {
-        Some(offset) => {
-            let content_end = content_start + offset;
-            (content_start..content_end, content_end + closing.len())
+    let mut index = content_start;
+    while index < bytes.len() {
+        if bytes[index] == b'"'
+            && bytes
+                .get(index + 1..index + 1 + hashes)
+                .is_some_and(|tail| tail.iter().all(|&byte| byte == b'#'))
+        {
+            return (&text[content_start..index], index + 1 + hashes);
         }
-        None => (content_start..text.len(), text.len()),
-    })
+        index += 1;
+    }
+    (&text[content_start..], bytes.len())
 }
 
-/// Return `true` when the code pushed so far ends with the `extern` keyword.
-fn follows_extern_keyword(code: &str) -> bool {
-    code.trim_end()
-        .strip_suffix("extern")
-        .is_some_and(|before| {
-            before
-                .chars()
-                .next_back()
-                .is_none_or(|ch| !is_ident_char(ch))
-        })
-}
-
-/// Return `true` when source has an `unsafe` block or function.
-pub(crate) fn has_unsafe(text: &str) -> bool {
-    keyword_spans(text, "unsafe").any(|span| {
-        let rest = text[span.end..].trim_start();
-        rest.starts_with('{')
-            || starts_with_keyword(rest, "fn")
-            || starts_with_keyword(rest, "extern")
-            || starts_with_keyword(rest, "impl")
-            || starts_with_keyword(rest, "trait")
-    })
-}
-
-/// Return `true` when source crosses an FFI boundary.
-pub(crate) fn has_ffi(text: &str) -> bool {
-    has_c_abi_extern(text) || text.contains("no_mangle") || has_repr_c(text)
-}
-
-/// Return `true` when the `extern` keyword names the `"C"` or `"C-unwind"` ABI.
+/// Return the index just past the char literal opened at `open`, or `None` for a lifetime or label.
 ///
-/// Whitespace, line breaks and blanked comments may sit between the keyword and the string.
-fn has_c_abi_extern(text: &str) -> bool {
-    keyword_spans(text, "extern").any(|span| {
-        let rest = text[span.end..].trim_start();
-        rest.starts_with("\"C\"") || rest.starts_with("\"C-unwind\"")
-    })
-}
-
-/// Return `true` when a closed `repr(...)` list names `C` at any top-level position.
-///
-/// One left-to-right pass keeps a stack with one entry per open `(`, so an
-/// unclosed `repr(` needs no rescan and a `C` inside a nested list does not count.
-fn has_repr_c(text: &str) -> bool {
+/// As in the Rust lexer, a quote opens a char literal when an escape follows it
+/// or when the character after next is a quote. After an escape, the search for
+/// the closing quote stops at the end of the line.
+fn char_literal_end(text: &str, open: usize) -> Option<usize> {
     let bytes = text.as_bytes();
-    let mut open: Vec<Option<ReprList>> = Vec::new();
-    for (index, &byte) in bytes.iter().enumerate() {
-        match byte {
-            b'(' => open.push(opens_repr_list(text, index).then_some(ReprList {
-                item_start: index + 1,
-                names_c: false,
-            })),
-            b',' => {
-                if let Some(Some(list)) = open.last_mut() {
-                    list.names_c |= text[list.item_start..index].trim() == "C";
-                    list.item_start = index + 1;
-                }
+    if bytes.get(open) != Some(&b'\'') {
+        return None;
+    }
+    let first = next_char(text, open + 1)?;
+    if first == '\\' {
+        let mut index = open + 1 + first.len_utf8();
+        let escaped = next_char(text, index)?;
+        index += escaped.len_utf8();
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\'' => return Some(index + 1),
+                b'\n' => return None,
+                _ => index += 1,
             }
-            b')' => {
-                if let Some(Some(list)) = open.pop()
-                    && (list.names_c || text[list.item_start..index].trim() == "C")
-                {
-                    return true;
-                }
-            }
-            _ => {}
+        }
+        None
+    } else {
+        let close = open + 1 + first.len_utf8();
+        (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
+    }
+}
+
+/// Return the index just past the lifetime or label opened at `quote`.
+fn lifetime_end(text: &str, quote: usize) -> usize {
+    let start = quote + 1;
+    ident_chars_end(text, raw_ident_after(text, start).unwrap_or(start))
+}
+
+/// Return the index just past the identifier starting at `start`.
+fn ident_end(text: &str, start: usize) -> usize {
+    ident_chars_end(text, raw_ident_after(text, start).unwrap_or(start))
+}
+
+/// Return the index after `r#` at `index` when a raw identifier follows.
+fn raw_ident_after(text: &str, index: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let after_prefix = index + 2;
+    (bytes.get(index) == Some(&b'r')
+        && bytes.get(index + 1) == Some(&b'#')
+        && next_char(text, after_prefix).is_some_and(is_ident_char))
+    .then_some(after_prefix)
+}
+
+/// Return the index just past the identifier characters starting at `start`.
+fn ident_chars_end(text: &str, start: usize) -> usize {
+    let mut index = start;
+    while let Some(ch) = next_char(text, index) {
+        if !is_ident_char(ch) {
+            break;
+        }
+        index += ch.len_utf8();
+    }
+    index
+}
+
+/// Return the index just past the numeric literal starting at `start`.
+fn number_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = start;
+    while bytes
+        .get(index)
+        .is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        index += 1;
+    }
+    if bytes.get(index) == Some(&b'.') && bytes.get(index + 1).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+        while bytes
+            .get(index)
+            .is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            index += 1;
         }
     }
-    false
+    index
 }
 
-/// An open `repr(` list while [`has_repr_c`] scans.
-struct ReprList {
-    /// Byte offset where the current top-level item starts.
-    item_start: usize,
-    /// An earlier top-level item is exactly `C`.
-    names_c: bool,
-}
-
-/// Return `true` when the `(` at `paren` follows `repr` with no identifier character before it.
-fn opens_repr_list(text: &str, paren: usize) -> bool {
-    const KEYWORD: &str = "repr";
-    let Some(start) = paren.checked_sub(KEYWORD.len()) else {
-        return false;
-    };
-    text.get(start..paren) == Some(KEYWORD)
-        && text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|ch| !is_ident_char(ch))
-}
-
-/// Return `true` when source defines a `macro_rules!` macro.
-pub(crate) fn has_macro_rules(text: &str) -> bool {
-    text.contains("macro_rules!")
-}
-
-/// Return `true` when source declares an async function or awaits.
-pub(crate) fn has_async(text: &str) -> bool {
-    text.contains("async fn") || contains_not_followed_by_ident(text, ".await")
-}
-
-/// Return `true` when source panics or unwraps.
-pub(crate) fn has_panic(text: &str) -> bool {
-    text.contains("panic!")
-        || contains_not_preceded_by_ident(text, "unwrap(")
-        || contains_not_preceded_by_ident(text, "expect(")
-}
-
-/// Return `true` when source uses static or thread-local state.
-pub(crate) fn has_statics(text: &str) -> bool {
-    has_static_mut_item(text) || text.contains("thread_local!") || text.contains("lazy_static!")
-}
-
-/// Return `true` when the `static` keyword is followed by the `mut` keyword.
-///
-/// Whitespace, line breaks and blanked comments may sit between the two
-/// keywords. The lifetime `'static` does not count, so `&'static mut u8`
-/// declares no static.
-fn has_static_mut_item(text: &str) -> bool {
-    keyword_spans(text, "static").any(|span| {
-        let is_lifetime = span.start > 0 && text.as_bytes()[span.start - 1] == b'\'';
-        !is_lifetime && starts_with_keyword(text[span.end..].trim_start(), "mut")
-    })
-}
-
-/// Return the byte range of each occurrence of `keyword` in `text` that is a whole word.
-fn keyword_spans(text: &str, keyword: &str) -> impl Iterator<Item = Range<usize>> {
-    text.match_indices(keyword).filter_map(move |(start, _)| {
-        let end = start + keyword.len();
-        let before_ok = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|ch| !is_ident_char(ch));
-        let after_ok = text[end..]
-            .chars()
-            .next()
-            .is_none_or(|ch| !is_ident_char(ch));
-        (before_ok && after_ok).then_some(start..end)
-    })
-}
-
-/// Return `true` when source uses a test attribute.
-pub(crate) fn has_test_attribute(text: &str) -> bool {
-    text.contains("#[cfg(test)]") || text.contains("#[test]")
-}
-
-/// Return `true` when `byte` can be part of an ASCII identifier word.
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+/// Return the character at byte offset `index` of `text`.
+fn next_char(text: &str, index: usize) -> Option<char> {
+    text.get(index..).and_then(|rest| rest.chars().next())
 }
 
 /// Return `true` when `ch` can be part of a Rust identifier.
@@ -363,154 +341,374 @@ fn is_ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-/// Return `true` when `needle` occurs without a following identifier character.
-fn contains_not_followed_by_ident(text: &str, needle: &str) -> bool {
-    let mut start = 0;
-    while let Some(offset) = text[start..].find(needle) {
-        let end = start + offset + needle.len();
-        if text[end..]
-            .chars()
-            .next()
-            .is_none_or(|ch| !is_ident_char(ch))
-        {
-            return true;
+/// Match all seven source signals over one token stream.
+fn match_signals(tokens: &[Token<'_>]) -> Found {
+    let mut found = Found::default();
+    let mut repr = ReprScanner::default();
+    for (index, token) in tokens.iter().copied().enumerate() {
+        if repr.observe(tokens, index, token) {
+            found.mark(Found::FFI);
         }
-        start = end;
+        match_signal_at(tokens, index, token, &mut found);
     }
-    false
+    found
 }
 
-/// Return `true` when `needle` occurs without a preceding identifier character.
-fn contains_not_preceded_by_ident(text: &str, needle: &str) -> bool {
-    let mut start = 0;
-    while let Some(offset) = text[start..].find(needle) {
-        let index = start + offset;
-        if text[..index]
-            .chars()
-            .next_back()
-            .is_none_or(|ch| !is_ident_char(ch))
-        {
-            return true;
+/// Match the signals that start at `tokens[index]`.
+fn match_signal_at(tokens: &[Token<'_>], index: usize, token: Token<'_>, found: &mut Found) {
+    let next = tokens.get(index + 1).copied();
+    match token {
+        Token::Ident("unsafe") => {
+            if matches!(
+                next,
+                Some(Token::Punct('{') | Token::Ident("fn" | "extern" | "impl" | "trait"))
+            ) {
+                found.mark(Found::UNSAFE_CODE);
+            }
         }
-        start = index + needle.len();
+        Token::Ident("extern") => {
+            if matches!(next, Some(Token::StringLit("C" | "C-unwind"))) {
+                found.mark(Found::FFI);
+            }
+        }
+        Token::Ident("no_mangle") => found.mark(Found::FFI),
+        Token::Ident("macro_rules") => {
+            if matches!(next, Some(Token::Punct('!'))) {
+                found.mark(Found::MACRO_RULES);
+            }
+        }
+        Token::Ident("async") => {
+            if matches!(next, Some(Token::Ident("fn"))) {
+                found.mark(Found::ASYNC);
+            }
+        }
+        Token::Punct('.') => {
+            if matches!(next, Some(Token::Ident("await"))) {
+                found.mark(Found::ASYNC);
+            }
+        }
+        Token::Ident("panic") => {
+            if matches!(next, Some(Token::Punct('!'))) {
+                found.mark(Found::PANIC);
+            }
+        }
+        Token::Ident("unwrap" | "expect") => {
+            if matches!(next, Some(Token::Punct('('))) {
+                found.mark(Found::PANIC);
+            }
+        }
+        Token::Ident("static") => {
+            if matches!(next, Some(Token::Ident("mut"))) {
+                found.mark(Found::STATICS);
+            }
+        }
+        Token::Ident("thread_local" | "lazy_static") => {
+            if matches!(next, Some(Token::Punct('!'))) {
+                found.mark(Found::STATICS);
+            }
+        }
+        Token::Punct('#') if is_test_attribute(&tokens[index..]) => {
+            found.mark(Found::TEST_ATTRIBUTE);
+        }
+        _ => {}
     }
-    false
 }
 
-/// Return `true` when `rest` starts with `keyword` as a whole word.
-fn starts_with_keyword(rest: &str, keyword: &str) -> bool {
-    let Some(tail) = rest.strip_prefix(keyword) else {
-        return false;
-    };
-    tail.chars().next().is_none_or(|ch| !is_ident_char(ch))
+/// Return `true` when tokens start with `#[test]` or `#[cfg(test)]`.
+fn is_test_attribute(tokens: &[Token<'_>]) -> bool {
+    matches!(
+        tokens,
+        [
+            Token::Punct('#'),
+            Token::Punct('['),
+            Token::Ident("test"),
+            Token::Punct(']'),
+            ..
+        ] | [
+            Token::Punct('#'),
+            Token::Punct('['),
+            Token::Ident("cfg"),
+            Token::Punct('('),
+            Token::Ident("test"),
+            Token::Punct(')'),
+            Token::Punct(']'),
+            ..
+        ]
+    )
+}
+
+/// State of open parentheses while looking for a `repr(...)` list naming `C`.
+#[derive(Debug, Default)]
+struct ReprScanner {
+    /// One entry per open parenthesis; only parentheses after `repr` carry state.
+    parens: Vec<Option<ReprList>>,
+}
+
+impl ReprScanner {
+    /// Observe one token and return `true` when a closed `repr` list names `C`.
+    fn observe(&mut self, tokens: &[Token<'_>], index: usize, token: Token<'_>) -> bool {
+        match token {
+            Token::Punct('(') => {
+                self.add_token(token);
+                let opens_repr = index > 0 && matches!(tokens[index - 1], Token::Ident("repr"));
+                self.parens.push(opens_repr.then(ReprList::default));
+                false
+            }
+            Token::Punct(')') => {
+                let names_c = matches!(
+                    self.parens.pop(),
+                    Some(Some(list)) if list.names_c || list.item == ReprItem::C
+                );
+                self.add_token(token);
+                names_c
+            }
+            Token::Punct(',') => {
+                if let Some(Some(list)) = self.parens.last_mut() {
+                    list.finish_item();
+                }
+                false
+            }
+            _ => {
+                self.add_token(token);
+                false
+            }
+        }
+    }
+
+    /// Add `token` to the current item of the innermost open `repr` list.
+    fn add_token(&mut self, token: Token<'_>) {
+        if let Some(Some(list)) = self.parens.last_mut() {
+            list.add_token(token);
+        }
+    }
+}
+
+/// An open `repr(...)` list while scanning tokens.
+#[derive(Debug, Default)]
+struct ReprList {
+    /// A completed top-level item names `C`.
+    names_c: bool,
+    /// Shape of the current top-level item.
+    item: ReprItem,
+}
+
+impl ReprList {
+    /// Add one token to the current top-level item.
+    fn add_token(&mut self, token: Token<'_>) {
+        self.item = if self.item == ReprItem::Empty && matches!(token, Token::Ident("C")) {
+            ReprItem::C
+        } else {
+            ReprItem::Other
+        };
+    }
+
+    /// Finish the current top-level item at a comma.
+    fn finish_item(&mut self) {
+        self.names_c |= self.item == ReprItem::C;
+        self.item = ReprItem::Empty;
+    }
+}
+
+/// Shape of the current top-level item inside a `repr(...)` list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ReprItem {
+    /// No token seen since the opening parenthesis or last comma.
+    #[default]
+    Empty,
+    /// The item is exactly one `C` identifier.
+    C,
+    /// The item is anything else.
+    Other,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        has_async, has_ffi, has_macro_rules, has_panic, has_statics, has_test_attribute,
-        has_unsafe, source_signals,
-    };
+    use super::source_signals;
     use crate::route::rules::Signal;
+
+    /// No signal at all.
+    const NONE: [Signal; 0] = [];
+
+    /// Every signal word, written as it reads in code.
+    const SIGNAL_WORDS: &str = "unsafe { } extern \"C\" extern \"C-unwind\" #[no_mangle] \
+        #[repr(C)] macro_rules! async fn x.await panic!() x.unwrap() static mut thread_local! \
+        #[cfg(test)] #[test]";
+
+    /// Assert that `text` yields `signal` through [`source_signals`].
+    #[track_caller]
+    fn assert_signal(text: &str, signal: Signal) {
+        let signals = source_signals(text);
+        assert!(
+            signals.contains(&signal),
+            "missing {signal:?} in {signals:?} for {text:?}"
+        );
+    }
+
+    /// Assert that `text` yields no `signal` through [`source_signals`].
+    #[track_caller]
+    fn assert_no_signal(text: &str, signal: Signal) {
+        let signals = source_signals(text);
+        assert!(
+            !signals.contains(&signal),
+            "unexpected {signal:?} in {signals:?} for {text:?}"
+        );
+    }
+
+    /// Assert that `hidden` yields no signal and that code after it still does.
+    fn assert_hides_signals(hidden: &str) {
+        assert_eq!(source_signals(hidden), NONE, "hidden: {hidden:?}");
+        assert_eq!(
+            source_signals(&format!("{hidden}\nunsafe {{ panic!() }}")),
+            [Signal::UnsafeCode, Signal::Panic],
+            "code after: {hidden:?}"
+        );
+    }
 
     #[test]
     fn detects_unsafe_blocks_and_functions() {
-        assert!(has_unsafe("unsafe { *ptr }"));
-        assert!(has_unsafe("pub unsafe fn call() {}"));
-        assert!(has_unsafe("unsafe extern \"C\" fn call() {}"));
-        assert!(has_unsafe("unsafe impl Send for Thing {}"));
-        assert!(has_unsafe("unsafe trait Marker {}"));
-        assert!(has_unsafe("unsafe\nfn call() {}"));
-        assert!(has_unsafe("unsafe\n  {\n    *ptr = 1;\n  }"));
-        assert!(!has_unsafe("fn safe() {}"));
-        assert!(!has_unsafe("#[forbid(unsafe_code)]"));
-        assert!(!has_unsafe("let unsafe_value = 1;"));
-        assert!(!has_unsafe("let my_unsafe = 1;"));
-        assert!(!has_unsafe("unsafe_code!();"));
-        assert!(!has_unsafe("unsafe()"));
-        assert!(!has_unsafe("unsafe"));
+        for code in [
+            "unsafe { *ptr }",
+            "pub unsafe fn call() {}",
+            "unsafe impl Send for Thing {}",
+            "unsafe trait Marker {}",
+            "unsafe\nfn call() {}",
+            "unsafe\n  {\n    *ptr = 1;\n  }",
+        ] {
+            assert_eq!(source_signals(code), [Signal::UnsafeCode], "code: {code:?}");
+        }
+        assert_eq!(
+            source_signals("unsafe extern \"C\" fn call() {}"),
+            [Signal::UnsafeCode, Signal::Ffi]
+        );
+        for code in [
+            "fn safe() {}",
+            "#[forbid(unsafe_code)]",
+            "let unsafe_value = 1;",
+            "let my_unsafe = 1;",
+            "unsafe_code!();",
+            "unsafe()",
+            "unsafe",
+        ] {
+            assert_eq!(source_signals(code), NONE, "code: {code:?}");
+        }
     }
 
     #[test]
     fn detects_ffi_markers() {
-        assert!(has_ffi("extern \"C\" fn call() {}"));
-        assert!(has_ffi("extern \"C-unwind\" fn call() {}"));
-        assert!(has_ffi("#[no_mangle]\npub fn call() {}"));
-        assert!(has_ffi(
-            "#[unsafe(no_mangle)]\npub extern \"C\" fn call() {}"
-        ));
-        assert!(has_ffi("#[repr(C)]\npub struct Pair { a: u8, b: u8 }"));
-        assert!(has_ffi(
-            "#[repr(C, packed)]\npub struct Packed { a: u8, b: u32 }"
-        ));
-        assert!(has_ffi("#[repr(C, u8)]\npub enum Tag { A, B }"));
-        assert!(!has_ffi("#[repr(Rust)]\nstruct Hidden;"));
-        assert!(has_ffi("#[repr(u8, C)]\npub enum Tag { A, B }"));
-        assert!(has_ffi(
-            "#[repr(align(8), C)]\npub struct Aligned { a: u8 }"
-        ));
+        for code in [
+            "extern \"C\" fn call() {}",
+            "extern \"C-unwind\" fn call() {}",
+            "#[no_mangle]\npub fn call() {}",
+            "#[unsafe(no_mangle)]\npub fn call() {}",
+            "#[unsafe(no_mangle)]\npub extern \"C\" fn call() {}",
+            "#[repr(C)]\npub struct Pair { a: u8, b: u8 }",
+            "#[repr(C, packed)]\npub struct Packed { a: u8, b: u32 }",
+            "#[repr(C, u8)]\npub enum Tag { A, B }",
+            "#[repr(u8, C)]\npub enum Tag { A, B }",
+            "#[repr(align(8), C)]\npub struct Aligned { a: u8 }",
+        ] {
+            assert_eq!(source_signals(code), [Signal::Ffi], "code: {code:?}");
+        }
+        assert_eq!(source_signals("#[repr(Rust)]\nstruct Hidden;"), NONE);
     }
 
     #[test]
     fn detects_repr_c_in_multiline_list_and_after_unclosed_repr() {
-        assert!(has_ffi(
-            "#[repr(\n    u8,\n    C,\n)]\npub enum Tag { A, B }"
-        ));
-        assert!(has_ffi("// repr(\n#[repr(u8, C)]\npub enum Tag { A, B }"));
-        assert!(has_ffi(
-            "// repr( repr(\n#[repr(align(8), C)]\npub struct Aligned { a: u8 }"
-        ));
-        assert!(!has_ffi("#[repr(u8, C2)]\npub enum Tag { A, B }"));
-        assert!(!has_ffi("#[repr(C,"));
-        assert!(!has_ffi("// repr(\nenum Tag { A,\nC,\n}"));
+        for code in [
+            "#[repr(\n    u8,\n    C,\n)]\npub enum Tag { A, B }",
+            "// repr(\n#[repr(u8, C)]\npub enum Tag { A, B }",
+            "// repr( repr(\n#[repr(align(8), C)]\npub struct Aligned { a: u8 }",
+        ] {
+            assert_eq!(source_signals(code), [Signal::Ffi], "code: {code:?}");
+        }
+        for code in [
+            "#[repr(u8, C2)]\npub enum Tag { A, B }",
+            "#[repr(C,",
+            "// repr(\nenum Tag { A,\nC,\n}",
+        ] {
+            assert_eq!(source_signals(code), NONE, "code: {code:?}");
+        }
     }
 
     #[test]
     fn ignores_repr_inside_identifiers_and_c_inside_nested_lists() {
-        assert!(!has_ffi("// my_repr(u8, C)\nfn call() {}"));
-        assert!(!has_ffi("let value = Myrepr(C);"));
-        assert!(!has_ffi("#[repr(foo(a, C, b))]\nstruct Wrapped;"));
-        assert!(!has_ffi("#[repr(align(C), u8)]\nstruct Wrapped;"));
+        for code in [
+            "// my_repr(u8, C)\nfn call() {}",
+            "let value = Myrepr(C);",
+            "#[repr(foo(a, C, b))]\nstruct Wrapped;",
+            "#[repr(align(C), u8)]\nstruct Wrapped;",
+        ] {
+            assert_eq!(source_signals(code), NONE, "code: {code:?}");
+        }
     }
 
     #[test]
     fn detects_macro_rules() {
-        assert!(has_macro_rules("macro_rules! make { () => {}; }"));
-        assert!(!has_macro_rules("fn make() {}"));
+        assert_eq!(
+            source_signals("macro_rules! make { () => {}; }"),
+            [Signal::MacroRules]
+        );
+        assert_eq!(source_signals("fn make() {}"), NONE);
     }
 
     #[test]
     fn detects_async_functions_and_awaits() {
-        assert!(has_async("async fn run() {}"));
-        assert!(has_async("let value = fetch().await"));
-        assert!(has_async("let value = fetch().await;"));
-        assert!(has_async("let value = fetch().await?;"));
-        assert!(has_async("let _ = foo.await_result; foo.await;"));
-        assert!(!has_async("let _ = foo.await_result;"));
-        assert!(!has_async("fn run() {}"));
+        for code in [
+            "async fn run() {}",
+            "async\nfn run() {}",
+            "async /* gap */ fn run() {}",
+            "let value = fetch().await",
+            "let value = fetch().await;",
+            "let value = fetch().await?;",
+            "let _ = foo.await_result; foo.await;",
+        ] {
+            assert_eq!(source_signals(code), [Signal::Async], "code: {code:?}");
+        }
+        for code in [
+            "let _ = foo.await_result;",
+            "fn run() {}",
+            "my_async fn run() {}",
+        ] {
+            assert_eq!(source_signals(code), NONE, "code: {code:?}");
+        }
     }
 
     #[test]
     fn detects_panic_and_unwrap_calls() {
-        assert!(has_panic("panic!(\"boom\");"));
-        assert!(has_panic("let value = option.unwrap();"));
-        assert!(has_panic("let value = result.expect(\"value\");"));
-        assert!(has_panic("fn my_unwrap(x: Option<i32>) { x.unwrap(); }"));
-        assert!(!has_panic("fn my_unwrap(x: i32) {}"));
-        assert!(!has_panic("fn my_expect(x: i32) {}"));
-        assert!(!has_panic("fn safe() {}"));
+        for code in [
+            "panic!(\"boom\");",
+            "let value = option.unwrap();",
+            "let value = result.expect(\"value\");",
+            "fn my_unwrap(x: Option<i32>) { x.unwrap(); }",
+        ] {
+            assert_eq!(source_signals(code), [Signal::Panic], "code: {code:?}");
+        }
+        for code in [
+            "fn my_unwrap(x: i32) {}",
+            "fn my_expect(x: i32) {}",
+            "fn safe() {}",
+            "my_panic!(\"boom\");",
+        ] {
+            assert_eq!(source_signals(code), NONE, "code: {code:?}");
+        }
     }
 
     #[test]
     fn detects_static_and_thread_local_state() {
-        assert!(has_statics("static mut COUNT: u32 = 0;"));
-        assert!(has_statics(
-            "thread_local! { static NAME: Cell<u8> = Cell::new(0); }"
-        ));
-        assert!(has_statics(
-            "lazy_static! { static ref NAME: String = String::new(); }"
-        ));
-        assert!(!has_statics("const LIMIT: usize = 4;"));
+        for code in [
+            "static mut COUNT: u32 = 0;",
+            "thread_local! { static NAME: Cell<u8> = Cell::new(0); }",
+            "lazy_static! { static ref NAME: String = String::new(); }",
+        ] {
+            assert_eq!(source_signals(code), [Signal::Statics], "code: {code:?}");
+        }
+        for code in [
+            "const LIMIT: usize = 4;",
+            "my_thread_local! { static NAME: Cell<u8> = Cell::new(0); }",
+            "my_lazy_static! { static ref NAME: String = String::new(); }",
+        ] {
+            assert_eq!(source_signals(code), NONE, "code: {code:?}");
+        }
     }
 
     #[test]
@@ -524,7 +722,7 @@ mod tests {
             "unsafe extern \"C\" { static mut errno: i32; }",
             "fn name() -> &'static str { \"x\" }\nstatic mut X: u8 = 0;",
         ] {
-            assert!(has_statics(declared), "declared: {declared:?}");
+            assert_signal(declared, Signal::Statics);
         }
         for not_declared in [
             "fn f(x: &'static mut u8) -> u8 { *x }",
@@ -536,7 +734,7 @@ mod tests {
             "struct Holder { slot: &'static mut u8 }",
             "static mutex: Mutex<u8> = Mutex::new(0);",
         ] {
-            assert!(!has_statics(not_declared), "not declared: {not_declared:?}");
+            assert_no_signal(not_declared, Signal::Statics);
         }
     }
 
@@ -558,9 +756,19 @@ mod tests {
 
     #[test]
     fn detects_test_attributes() {
-        assert!(has_test_attribute("#[cfg(test)]\nmod tests {}"));
-        assert!(has_test_attribute("#[test]\nfn works() {}"));
-        assert!(!has_test_attribute("fn works() {}"));
+        for code in [
+            "#[cfg(test)]\nmod tests {}",
+            "#[test]\nfn works() {}",
+            "#[ cfg(test) ]\nmod tests {}",
+            "#[cfg( test )]\nmod tests {}",
+        ] {
+            assert_eq!(
+                source_signals(code),
+                [Signal::TestAttribute],
+                "code: {code:?}"
+            );
+        }
+        assert_eq!(source_signals("fn works() {}"), NONE);
     }
 
     #[test]
@@ -588,21 +796,42 @@ mod tests {
         );
     }
 
-    /// No signal at all.
-    const NONE: [Signal; 0] = [];
-
-    /// Every signal word, written as it reads in code.
-    const SIGNAL_WORDS: &str = "unsafe { } extern \"C\" extern \"C-unwind\" #[no_mangle] \
-        #[repr(C)] macro_rules! async fn x.await panic!() x.unwrap() static mut thread_local! \
-        #[cfg(test)] #[test]";
-
-    /// Assert that `hidden` yields no signal and that code after it still does.
-    fn assert_hides_signals(hidden: &str) {
-        assert_eq!(source_signals(hidden), NONE, "hidden: {hidden:?}");
+    #[test]
+    fn fixes_identifier_prefix_and_whitespace_edge_cases() {
+        for false_positive in [
+            "my_macro_rules! make { () => {}; }",
+            "my_panic!(\"boom\");",
+            "my_thread_local! { static NAME: Cell<u8> = Cell::new(0); }",
+            "my_lazy_static! { static ref NAME: String = String::new(); }",
+            "not_no_mangle",
+            "my_async fn run() {}",
+        ] {
+            assert_eq!(
+                source_signals(false_positive),
+                NONE,
+                "false positive: {false_positive:?}"
+            );
+        }
+        for code in ["async\nfn run() {}", "async /* gap */ fn run() {}"] {
+            assert_eq!(source_signals(code), [Signal::Async], "code: {code:?}");
+        }
+        for code in [
+            "#[ cfg(test) ]\nmod tests {}",
+            "#[cfg( test )]\nmod tests {}",
+        ] {
+            assert_eq!(
+                source_signals(code),
+                [Signal::TestAttribute],
+                "code: {code:?}"
+            );
+        }
         assert_eq!(
-            source_signals(&format!("{hidden}\nunsafe {{ panic!() }}")),
-            [Signal::UnsafeCode, Signal::Panic],
-            "code after: {hidden:?}"
+            source_signals("#[unsafe(no_mangle)]\npub fn call() {}"),
+            [Signal::Ffi]
+        );
+        assert_eq!(
+            source_signals("#[unsafe(no_mangle)]\npub extern \"C\" fn call() {}"),
+            [Signal::Ffi]
         );
     }
 
@@ -743,7 +972,7 @@ mod tests {
             "extern\r\n    \"C\" fn f() {}",
             "extern crate a;\nextern\n\"C\" fn f() {}",
         ] {
-            assert!(has_ffi(ffi), "ffi: {ffi:?}");
+            assert_signal(ffi, Signal::Ffi);
         }
         for not_ffi in [
             "extern crate a;",
@@ -751,7 +980,7 @@ mod tests {
             "extern_fn \"C\"",
             "extern \"Rust\" fn f() {}",
         ] {
-            assert!(!has_ffi(not_ffi), "not ffi: {not_ffi:?}");
+            assert_no_signal(not_ffi, Signal::Ffi);
         }
     }
 
@@ -792,25 +1021,25 @@ mod tests {
     #[test]
     fn unicode_identifiers_do_not_form_keyword_boundaries() {
         // `unsafe`
-        assert!(!has_unsafe("éunsafe { *ptr }"));
-        assert!(!has_unsafe("unsafeé { *ptr }"));
-        assert!(has_unsafe("unsafe { café(); }"));
+        assert_no_signal("éunsafe { *ptr }", Signal::UnsafeCode);
+        assert_no_signal("unsafeé { *ptr }", Signal::UnsafeCode);
+        assert_signal("unsafe { café(); }", Signal::UnsafeCode);
         // `extern`
-        assert!(!has_ffi("éextern \"C\" fn f() {}"));
-        assert!(!has_ffi("externé \"C\" fn f() {}"));
-        assert!(has_ffi("extern \"C\" fn café_é() {}"));
+        assert_no_signal("éextern \"C\" fn f() {}", Signal::Ffi);
+        assert_no_signal("externé \"C\" fn f() {}", Signal::Ffi);
+        assert_signal("extern \"C\" fn café_é() {}", Signal::Ffi);
         // `static` and `mut`
-        assert!(!has_statics("éstatic mut X: u8 = 0;"));
-        assert!(!has_statics("staticé mut X: u8 = 0;"));
-        assert!(!has_statics("static émut X: u8 = 0;"));
-        assert!(!has_statics("static muté X: u8 = 0;"));
-        assert!(!has_statics("fn f(x: &'staticé mut u8) {}"));
-        assert!(has_statics("static mut Xé: u8 = 0;"));
-        assert!(has_statics("éstaticé();\nstatic mut X: u8 = 0;"));
+        assert_no_signal("éstatic mut X: u8 = 0;", Signal::Statics);
+        assert_no_signal("staticé mut X: u8 = 0;", Signal::Statics);
+        assert_no_signal("static émut X: u8 = 0;", Signal::Statics);
+        assert_no_signal("static muté X: u8 = 0;", Signal::Statics);
+        assert_no_signal("fn f(x: &'staticé mut u8) {}", Signal::Statics);
+        assert_signal("static mut Xé: u8 = 0;", Signal::Statics);
+        assert_signal("éstaticé();\nstatic mut X: u8 = 0;", Signal::Statics);
         // 3- and 4-byte UTF-8 characters (CJK and non-BMP letter)
-        assert!(!has_unsafe("漢unsafe { *ptr }"));
-        assert!(!has_unsafe("unsafe𐐀 { *ptr }"));
-        assert!(!has_statics("static 漢mut X: u8 = 0;"));
+        assert_no_signal("漢unsafe { *ptr }", Signal::UnsafeCode);
+        assert_no_signal("unsafe𐐀 { *ptr }", Signal::UnsafeCode);
+        assert_no_signal("static 漢mut X: u8 = 0;", Signal::Statics);
         assert_eq!(source_signals(r##"m!(ér#"a\"#; unsafe {})"##), NONE);
         assert_eq!(source_signals(r##"m!(ébr#"a\"#; unsafe {})"##), NONE);
         assert_eq!(source_signals(r##"m!(écr#"a\"#; unsafe {})"##), NONE);
@@ -818,21 +1047,21 @@ mod tests {
             source_signals("static /* é */ mut X: u8 = 0;"),
             [Signal::Statics]
         );
-        assert!(!has_statics("fn f(x: &'static mut u8) {}"));
+        assert_no_signal("fn f(x: &'static mut u8) {}", Signal::Statics);
         // `repr`
-        assert!(!has_ffi("#[érepr(C)]\nstruct X;"));
-        assert!(!has_ffi("#[repré(C)]\nstruct X;"));
-        assert!(has_ffi("#[repr(C)]\nstruct É;"));
+        assert_no_signal("#[érepr(C)]\nstruct X;", Signal::Ffi);
+        assert_no_signal("#[repré(C)]\nstruct X;", Signal::Ffi);
+        assert_signal("#[repr(C)]\nstruct É;", Signal::Ffi);
         // `.await`
-        assert!(!has_async("let x = fut.awaité;"));
-        assert!(!has_async("let x = fut.await_;"));
-        assert!(has_async("let x = é.await;"));
+        assert_no_signal("let x = fut.awaité;", Signal::Async);
+        assert_no_signal("let x = fut.await_;", Signal::Async);
+        assert_signal("let x = é.await;", Signal::Async);
         // `unwrap(` and `expect(`
-        assert!(!has_panic("let x = éunwrap();"));
-        assert!(!has_panic("let x = unwrapé();"));
-        assert!(!has_panic("let x = éexpect(\"x\");"));
-        assert!(!has_panic("let x = expecté(\"x\");"));
-        assert!(has_panic("let x = résultat.expect(\"x\");"));
+        assert_no_signal("let x = éunwrap();", Signal::Panic);
+        assert_no_signal("let x = unwrapé();", Signal::Panic);
+        assert_no_signal("let x = éexpect(\"x\");", Signal::Panic);
+        assert_no_signal("let x = expecté(\"x\");", Signal::Panic);
+        assert_signal("let x = résultat.expect(\"x\");", Signal::Panic);
     }
 
     #[test]

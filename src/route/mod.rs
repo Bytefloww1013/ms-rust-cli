@@ -16,7 +16,7 @@ use crate::error::CliError;
 use crate::search::{SearchOptions, exact_id_matches, matched_query_words, search, trim_id_word};
 
 use rules::{RULES, Signal, Target};
-use signals::Manifest;
+use signals::{Manifest, ParsedManifest};
 
 /// Maximum number of hits that each task search routes to guidelines.
 const TASK_HITS: usize = 5;
@@ -397,7 +397,7 @@ pub struct RouteResult {
     pub topics: Vec<RouteTopic>,
     /// Whether the repository scan hit the `.rs` file limit.
     pub truncated_rs_files: bool,
-    /// One-line warnings for unreadable or non-UTF-8 entries skipped during a repo walk.
+    /// One-line warnings for unreadable, non-UTF-8, or unparseable inputs.
     pub warnings: Vec<String>,
 }
 
@@ -433,13 +433,13 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
     }
 
     let mut detected = Vec::new();
+    let mut warnings = Vec::new();
     for path in &request.files {
         let text = read_file(path)?;
-        collect_file_signals(path, &text, &mut detected);
+        collect_file_signals(path, &text, &mut detected, &mut warnings);
     }
 
     let mut truncated_rs_files = false;
-    let mut warnings = Vec::new();
     if let Some(repo) = &request.repo {
         let mut scan = RepoSignals {
             signals: Vec::new(),
@@ -450,7 +450,7 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
         scan_repo(repo, &mut scan)?;
         detected.extend(scan.signals);
         truncated_rs_files = scan.truncated;
-        warnings = scan.warnings;
+        warnings.extend(scan.warnings);
     }
 
     apply_signals(
@@ -703,21 +703,49 @@ fn read_file(path: &Path) -> Result<String, CliError> {
 }
 
 /// Detect signals in one explicit `--file` input.
-fn collect_file_signals(path: &Path, text: &str, signals: &mut Vec<Signal>) {
+fn collect_file_signals(
+    path: &Path,
+    text: &str,
+    signals: &mut Vec<Signal>,
+    warnings: &mut Vec<String>,
+) {
     let is_manifest = path
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == "Cargo.toml");
     if is_manifest {
-        let manifest = signals::parse_manifest(text);
-        signals.extend(package_target_signals(&manifest, path.parent()));
-        signals.extend(manifest.signals);
+        collect_manifest_signals(path, text, signals, warnings);
     } else {
         signals.extend(signals::source_signals(text));
         if is_in_tests_directory(path) {
             signals.push(Signal::TestsDirectory);
         }
     }
+}
+
+/// Add manifest signals for `text`, warning once when its TOML does not parse.
+fn collect_manifest_signals(
+    path: &Path,
+    text: &str,
+    signals: &mut Vec<Signal>,
+    warnings: &mut Vec<String>,
+) {
+    match signals::parse_manifest(text) {
+        Ok(parsed) => {
+            signals.extend(package_target_signals(&parsed.manifest, path.parent()));
+            signals.extend(parsed.manifest.signals);
+        }
+        Err(error) => warnings.push(manifest_parse_warning(path, &error)),
+    }
+}
+
+/// Format a one-line warning for manifest `path` that is not valid TOML.
+fn manifest_parse_warning(path: &Path, error: &toml::de::Error) -> String {
+    format!(
+        "cannot parse {}: {}",
+        path.display(),
+        error.message().replace('\n', " ")
+    )
 }
 
 /// Return `true` when the file's immediate parent directory is named `tests`.
@@ -823,11 +851,7 @@ fn scan_file(path: &Path, name: &str, size: u64, state: &mut RepoSignals) {
         let Some(text) = read_repo_file(path, &mut state.warnings) else {
             return;
         };
-        let manifest = signals::parse_manifest(&text);
-        state
-            .signals
-            .extend(package_target_signals(&manifest, path.parent()));
-        state.signals.extend(manifest.signals);
+        collect_manifest_signals(path, &text, &mut state.signals, &mut state.warnings);
     } else if path.extension().is_some_and(|extension| extension == "rs") {
         if size > MAX_FILE_BYTES {
             return;
@@ -881,14 +905,22 @@ fn scan_root_manifest(root: &Path, state: &mut RepoSignals) -> Option<RootManife
     }
     let real_root = fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
     let scope = match root_manifest_text(&path, &mut state.warnings) {
-        Some(text) => {
-            let manifest = signals::parse_manifest(&text);
-            state
-                .signals
-                .extend(package_target_signals(&manifest, Some(root)));
-            state.signals.extend(manifest.signals);
-            RepoScope::parse(&text, root, real_root, &mut state.warnings)
-        }
+        Some(text) => match signals::parse_manifest(&text) {
+            Ok(ParsedManifest { table, manifest }) => {
+                state
+                    .signals
+                    .extend(package_target_signals(&manifest, Some(root)));
+                state.signals.extend(manifest.signals);
+                RepoScope::from_table(&table, root, real_root, &mut state.warnings)
+            }
+            Err(error) => {
+                state.warnings.push(format!(
+                    "skipped nested packages: {}",
+                    manifest_parse_warning(&path, &error)
+                ));
+                RepoScope::empty(root, real_root)
+            }
+        },
         None => RepoScope::empty(root, real_root),
     };
     Some(RootManifest { path, scope })
@@ -987,25 +1019,19 @@ impl RepoScope {
         }
     }
 
-    /// Read the scope from root manifest `text`.
+    /// Read the scope from root manifest `table`.
     ///
     /// Reads `[workspace] members` and `exclude`, and the `path` of every
     /// dependency in the dependency tables, `[target.<cfg>]` tables and
-    /// `[workspace.dependencies]`. Text that is not valid TOML, or a member
-    /// glob that does not parse, adds a warning.
-    fn parse(text: &str, walk_root: &Path, root: PathBuf, warnings: &mut Vec<String>) -> Self {
+    /// `[workspace.dependencies]`. A member glob that does not parse adds a
+    /// warning.
+    fn from_table(
+        manifest: &Table,
+        walk_root: &Path,
+        root: PathBuf,
+        warnings: &mut Vec<String>,
+    ) -> Self {
         let mut scope = Self::empty(walk_root, root);
-        let manifest = match toml::from_str::<Table>(text) {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                warnings.push(format!(
-                    "skipped nested packages: cannot parse {}: {}",
-                    walk_root.join("Cargo.toml").display(),
-                    error.message().replace('\n', " ")
-                ));
-                return scope;
-            }
-        };
         let workspace = manifest.get("workspace").and_then(Value::as_table);
         for member in workspace_strings(workspace, "members") {
             let dir = scope.resolve(member);
@@ -1026,7 +1052,7 @@ impl RepoScope {
             let dir = scope.resolve(exclude);
             scope.exclude.push(dir);
         }
-        for path in dependency_paths(&manifest) {
+        for path in dependency_paths(manifest) {
             let dir = scope.resolve(path);
             scope.dependencies.push(dir);
         }
@@ -1298,14 +1324,18 @@ struct RepoSignals {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{RepoScope, normalize_path};
+    use super::{
+        RepoScope, collect_file_signals, collect_manifest_signals, manifest_parse_warning,
+        normalize_path,
+    };
 
-    /// Parse `text` as the manifest of a repository that the walk reaches as
-    /// `repo` and that resolves to `/work/repo`.
+    /// Build the scope for `text` as the manifest of a repository that the walk
+    /// reaches as `repo` and that resolves to `/work/repo`.
     fn scope(text: &str) -> (RepoScope, Vec<String>) {
+        let table = toml::from_str::<toml::Table>(text).expect("test manifest is valid TOML");
         let mut warnings = Vec::new();
-        let scope = RepoScope::parse(
-            text,
+        let scope = RepoScope::from_table(
+            &table,
             Path::new("repo"),
             PathBuf::from("/work/repo"),
             &mut warnings,
@@ -1524,13 +1554,58 @@ patched = { path = "patched" }
     }
 
     #[test]
-    fn invalid_toml_or_member_glob_adds_a_warning() {
-        let (scope_from_bad_toml, warnings) =
-            scope("[dependencies\nhelper = { path = \"helper\" }\n");
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("repo/Cargo.toml"), "{warnings:?}");
-        assert!(!includes(&scope_from_bad_toml, "helper"));
+    fn invalid_toml_warning_names_the_file_and_toml_error() {
+        let error =
+            super::signals::parse_manifest("[dependencies\nhelper = { path = \"helper\" }\n")
+                .expect_err("invalid manifest must fail to parse");
+        let warning = manifest_parse_warning(Path::new("repo/Cargo.toml"), &error);
+        assert_eq!(warning.lines().count(), 1, "{warning}");
+        assert!(warning.contains("repo/Cargo.toml"), "{warning}");
+        assert!(
+            warning.contains(&error.message().replace('\n', " ")),
+            "{warning}"
+        );
+    }
 
+    #[test]
+    fn invalid_manifest_collectors_warn_once_with_the_path_and_keep_other_signals() {
+        let invalid = "[package]\nname = \"broken-sys\"\n\n[features]\n\n[dependencies\n";
+        let mut signals = Vec::new();
+        let mut warnings = Vec::new();
+        collect_file_signals(
+            Path::new("/work/Cargo.toml"),
+            invalid,
+            &mut signals,
+            &mut warnings,
+        );
+        collect_manifest_signals(
+            Path::new("/work/crates/nested/Cargo.toml"),
+            invalid,
+            &mut signals,
+            &mut warnings,
+        );
+        collect_file_signals(
+            Path::new("/work/src/lib.rs"),
+            "pub unsafe fn kept() {}\n",
+            &mut signals,
+            &mut warnings,
+        );
+        assert!(signals.contains(&crate::route::rules::Signal::UnsafeCode));
+        assert!(!signals.contains(&crate::route::rules::Signal::SysCrate));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("/work/Cargo.toml"), "{warnings:?}");
+        assert!(
+            warnings[1].contains("/work/crates/nested/Cargo.toml"),
+            "{warnings:?}"
+        );
+        for warning in &warnings {
+            assert_eq!(warning.lines().count(), 1, "{warning}");
+            assert!(warning.contains("cannot parse"), "{warning}");
+        }
+    }
+
+    #[test]
+    fn bad_member_glob_adds_a_warning() {
         let (bad_glob, warnings) = scope("[workspace]\nmembers = [\"crates/[a\", \"crates/b\"]\n");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("crates/[a"), "{warnings:?}");

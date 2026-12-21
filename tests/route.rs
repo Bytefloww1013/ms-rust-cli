@@ -610,7 +610,7 @@ fn manifest_workspace_in_dotted_keys_or_inline_table_adds_project_topic() {
 }
 
 #[test]
-fn manifest_that_is_not_valid_toml_adds_no_signals() {
+fn manifest_that_is_not_valid_toml_warns_and_adds_no_signals() {
     let dir = TestDir::new("manifest-not-toml");
     let manifest = dir.write(
         "Cargo.toml",
@@ -619,11 +619,58 @@ fn manifest_that_is_not_valid_toml_adds_no_signals() {
     dir.write("src/lib.rs", "pub fn ok() {}\n");
     let output = run(&["route", "--file", path_arg(&manifest), "--json"]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert_eq!(stderr(&output), "");
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
+    assert!(
+        lines[0].contains(path_arg(&manifest)),
+        "warning does not name the manifest:\n{warn}"
+    );
+    assert!(
+        lines[0].contains("cannot parse"),
+        "warning does not say the manifest did not parse:\n{warn}"
+    );
     let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
     assert_baseline(&doc);
     assert_empty(topics(&doc));
     assert_empty(selected(&doc));
+}
+
+#[test]
+fn invalid_file_manifest_warning_accumulates_with_other_inputs() {
+    let dir = TestDir::new("manifest-not-toml-accumulate");
+    let bad_manifest = dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"broken-sys\"\n\n[features]\n\n[dependencies\n",
+    );
+    let good_file = dir.write("good.rs", "pub unsafe fn good() {}\n");
+    let output = run(&[
+        "route",
+        "--file",
+        path_arg(&bad_manifest),
+        "--file",
+        path_arg(&good_file),
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
+    assert!(
+        lines[0].contains(path_arg(&bad_manifest)),
+        "warning does not name the manifest:\n{warn}"
+    );
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&"M-UNSAFE"),
+        "explicit valid file was skipped: {selected_ids:?}"
+    );
+    assert!(
+        !selected_ids.contains(&"M-FEATURES-ADDITIVE"),
+        "invalid manifest leaked signals: {selected_ids:?}"
+    );
 }
 
 #[test]
@@ -1181,9 +1228,110 @@ fn repo_walk_warns_when_the_root_manifest_is_not_valid_toml() {
         lines[0].contains(path_arg(&manifest)),
         "warning does not name the manifest:\n{warn}"
     );
+    assert!(
+        lines[0].contains("cannot parse"),
+        "warning does not say the manifest did not parse:\n{warn}"
+    );
     let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
     assert_baseline(&doc);
     assert_no_binary_probe(&doc);
+}
+
+#[test]
+fn repo_walk_warns_when_a_nested_manifest_is_not_valid_toml_and_continues() {
+    let dir = TestDir::new("invalid-nested-manifest");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [workspace]\nmembers = [\"crates/*\"]\n",
+    );
+    dir.write("src/lib.rs", "pub fn ok() {}\n");
+    let broken_manifest = dir.write(
+        "crates/broken/Cargo.toml",
+        "[package]\nname = \"broken-sys\"\n\n[lib]\nproc-macro = true\n\n[features]\n\n\
+         [dependencies\n",
+    );
+    dir.write("crates/broken/src/lib.rs", "pub fn ok() {}\n");
+    dir.write(
+        "crates/good/Cargo.toml",
+        "[package]\nname = \"good\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write("crates/good/src/lib.rs", "pub unsafe fn good() {}\n");
+
+    let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
+    assert!(
+        lines[0].contains(path_arg(&broken_manifest)),
+        "warning does not name the nested manifest:\n{warn}"
+    );
+    assert!(
+        lines[0].contains("cannot parse"),
+        "warning does not say the manifest did not parse:\n{warn}"
+    );
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    let selected_ids = ids(selected(&doc));
+    assert!(
+        selected_ids.contains(&"M-UNSAFE"),
+        "valid crate was skipped: {selected_ids:?}"
+    );
+    assert!(
+        !selected_ids.contains(&"M-SYS-CRATES"),
+        "invalid manifest leaked signals: {selected_ids:?}"
+    );
+    assert!(
+        !slugs(topics(&doc)).contains(&"macros-guidelines"),
+        "invalid manifest leaked target signals: {:?}",
+        slugs(topics(&doc))
+    );
+}
+
+#[test]
+fn file_and_repo_manifest_warnings_accumulate_without_duplicates() {
+    let dir = TestDir::new("invalid-manifest-accumulate");
+    let file_manifest = dir.write(
+        "explicit/Cargo.toml",
+        "[package]\nname = \"broken-sys\"\n\n[dependencies\n",
+    );
+    let repo_manifest = dir.write(
+        "repo/Cargo.toml",
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies\n",
+    );
+    dir.write("repo/src/lib.rs", "pub fn ok() {}\n");
+    let good_file = dir.write("good.rs", "pub unsafe fn good() {}\n");
+
+    let output = run(&[
+        "route",
+        "--file",
+        path_arg(&file_manifest),
+        "--file",
+        path_arg(&good_file),
+        "--repo",
+        path_arg(&dir.path.join("repo")),
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2 warning lines, got:\n{warn}");
+    for manifest in [&file_manifest, &repo_manifest] {
+        let count = lines
+            .iter()
+            .filter(|line| line.contains(path_arg(manifest)))
+            .count();
+        assert_eq!(
+            count,
+            1,
+            "expected one warning for {}, got:\n{warn}",
+            manifest.display()
+        );
+    }
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert!(ids(selected(&doc)).contains(&"M-UNSAFE"));
 }
 
 #[test]

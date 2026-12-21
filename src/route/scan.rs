@@ -19,13 +19,13 @@ const MAX_FILE_BYTES: u64 = 1_000_000;
 
 /// Signals, warnings, and file-cap status from one Repository Scan.
 #[derive(Debug)]
-pub(crate) struct ScanResult {
+pub(super) struct ScanResult {
     /// Detected signals in encounter order.
-    pub(crate) signals: Vec<Signal>,
+    pub(super) signals: Vec<Signal>,
     /// One-line warnings for unreadable, non-UTF-8, or unparseable inputs.
-    pub(crate) warnings: Vec<String>,
+    pub(super) warnings: Vec<String>,
     /// Whether the repository scan hit the `.rs` file limit.
-    pub(crate) truncated_rs_files: bool,
+    pub(super) truncated_rs_files: bool,
 }
 
 /// Run one Repository Scan over explicit files and an optional repository.
@@ -38,7 +38,7 @@ pub(crate) struct ScanResult {
 ///
 /// Returns a file error when an explicit file cannot be read or when the
 /// repository path is missing, not a directory, or cannot be scanned.
-pub(crate) fn scan(files: &[PathBuf], repo: Option<&Path>) -> Result<ScanResult, CliError> {
+pub(super) fn scan(files: &[PathBuf], repo: Option<&Path>) -> Result<ScanResult, CliError> {
     let mut state = ScanState {
         signals: Vec::new(),
         rs_files: 0,

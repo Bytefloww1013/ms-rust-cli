@@ -1132,8 +1132,14 @@ fn repo_walk_warns_when_the_root_manifest_is_a_broken_symlink() {
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
     assert!(
-        lines[0].contains("cannot read") && lines[0].contains(path_arg(&manifest)),
-        "warning does not say the manifest cannot be read:\n{warn}"
+        lines[0].contains("cannot read root manifest")
+            && lines[0].contains(path_arg(&manifest))
+            && lines[0].contains("skipped its signals and nested packages"),
+        "warning does not say the root manifest cannot be read and its signals and nested packages were skipped:\n{warn}"
+    );
+    assert!(
+        !lines[0].starts_with("skipped nested packages:"),
+        "warning still uses the old misleading prefix:\n{warn}"
     );
     let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
     assert_baseline(&doc);
@@ -1197,8 +1203,15 @@ fn repo_walk_warns_when_the_root_manifest_is_too_large() {
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
     assert!(
-        lines[0].contains(path_arg(&manifest)),
-        "warning does not name the manifest:\n{warn}"
+        lines[0].contains("cannot read root manifest")
+            && lines[0].contains(path_arg(&manifest))
+            && lines[0].contains("larger than")
+            && lines[0].contains("skipped its signals and nested packages"),
+        "warning does not name the oversized root manifest and skipped work:\n{warn}"
+    );
+    assert!(
+        !lines[0].starts_with("skipped nested packages:"),
+        "warning still uses the old misleading prefix:\n{warn}"
     );
     let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
     assert_baseline(&doc);
@@ -1225,12 +1238,14 @@ fn repo_walk_warns_when_the_root_manifest_is_not_valid_toml() {
     let lines: Vec<&str> = warn.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 warning line, got:\n{warn}");
     assert!(
-        lines[0].contains(path_arg(&manifest)),
-        "warning does not name the manifest:\n{warn}"
+        lines[0].contains("cannot parse root manifest")
+            && lines[0].contains(path_arg(&manifest))
+            && lines[0].contains("skipped its signals and nested packages"),
+        "warning does not name the invalid root manifest and skipped work:\n{warn}"
     );
     assert!(
-        lines[0].contains("cannot parse"),
-        "warning does not say the manifest did not parse:\n{warn}"
+        !lines[0].starts_with("skipped nested packages:"),
+        "warning still uses the old misleading prefix:\n{warn}"
     );
     let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
     assert_baseline(&doc);

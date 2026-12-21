@@ -1,4 +1,4 @@
-//! `msrust agents` command.
+//! Agent instruction block and file splicing for `msrust agents`.
 
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -6,9 +6,7 @@ use std::io::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::cli::AgentsArgs;
 use crate::error::CliError;
-use crate::output::Output;
 
 /// Marker that starts the managed block in a target file.
 const START_MARKER: &str = "<!-- msrust:start -->";
@@ -17,7 +15,7 @@ const START_MARKER: &str = "<!-- msrust:start -->";
 const END_MARKER: &str = "<!-- msrust:end -->";
 
 /// Instruction block for `AGENTS.md` and `CLAUDE.md` files.
-const BLOCK: &str = "\
+pub(crate) const BLOCK: &str = "\
 ## Microsoft Pragmatic Rust Guidelines
 
 Use the `msrust` command to read Microsoft's Pragmatic Rust Guidelines. The guidelines are embedded in the binary, so no network access is needed.
@@ -44,22 +42,14 @@ Commands:
 - `msrust info` prints the tool version and embedded guidelines metadata.
 - `msrust info --license` prints the guidelines license text.";
 
-/// Print the agent instruction block or write it into a file.
+/// Write the managed instruction block into `path`.
 ///
 /// # Errors
 ///
-/// Returns an error when `--write` cannot resolve a symlink, read or write the
+/// Returns an error when the path cannot resolve a symlink, read or write the
 /// target file, or find zero or one ordered pair of markers in an existing
 /// file.
-pub fn run(args: &AgentsArgs) -> Result<Output, CliError> {
-    if let Some(path) = &args.write {
-        write_block(path)?;
-        return Ok(Output::Written(path.display().to_string()));
-    }
-    Ok(Output::Agents(BLOCK.to_owned()))
-}
-
-fn write_block(path: &Path) -> Result<(), CliError> {
+pub(crate) fn write_block(path: &Path) -> Result<(), CliError> {
     let target = resolve_target(path)?;
     let updated = match fs::read(&target) {
         Ok(existing) => update_existing(path, existing)?,

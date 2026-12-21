@@ -1,21 +1,7 @@
-use std::process::{Command, Output};
-
 use serde_json::Value;
 
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_msrust"))
-        .args(args)
-        .output()
-        .expect("failed to execute msrust binary")
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8(output.stdout.clone()).expect("stdout is UTF-8")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8(output.stderr.clone()).expect("stderr is UTF-8")
-}
+mod common;
+use common::{run, stderr, stdout};
 
 fn assert_json_keys(value: &Value, expected: &[&str]) {
     let mut keys: Vec<&str> = value
@@ -31,7 +17,7 @@ fn assert_json_keys(value: &Value, expected: &[&str]) {
 #[test]
 fn info_prints_version_sha256_and_date_as_markdown() {
     let output = run(&["info"]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     assert_eq!(
@@ -45,7 +31,7 @@ fn info_prints_version_sha256_and_date_as_markdown() {
 #[test]
 fn info_json_has_version_sha256_and_date_fields() {
     let output = run(&["info", "--json"]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let document: Value =
@@ -65,7 +51,7 @@ fn info_json_has_version_sha256_and_date_fields() {
 #[test]
 fn info_license_prints_the_microsoft_mit_license() {
     let output = run(&["info", "--license"]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let text = stdout(&output);
@@ -79,7 +65,7 @@ fn info_license_prints_the_microsoft_mit_license() {
 #[test]
 fn info_license_and_json_are_mutually_exclusive() {
     let output = run(&["info", "--license", "--json"]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.exit_code, 2);
     assert_eq!(stdout(&output), "");
     let error = stderr(&output);
     assert!(error.contains("cannot be used with"), "stderr: {error}");
@@ -88,7 +74,7 @@ fn info_license_and_json_are_mutually_exclusive() {
 #[test]
 fn json_before_info_license_is_a_usage_error() {
     let output = run(&["--json", "info", "--license"]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.exit_code, 2);
     assert_eq!(stdout(&output), "");
     let error = stderr(&output);
     assert!(error.contains("cannot be used with"), "stderr: {error}");
@@ -97,7 +83,7 @@ fn json_before_info_license_is_a_usage_error() {
 #[test]
 fn json_before_info_license_prints_info_usage() {
     let output = run(&["--json", "info", "--license"]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.exit_code, 2);
     assert_eq!(stdout(&output), "");
     let error = stderr(&output);
     assert!(
@@ -113,7 +99,7 @@ fn json_before_info_license_prints_info_usage() {
 #[test]
 fn info_help_gives_an_example_without_color() {
     let output = run(&["info", "--help"]);
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.exit_code, 0);
     assert_eq!(stderr(&output), "");
 
     let text = stdout(&output);

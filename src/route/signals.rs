@@ -262,11 +262,20 @@ pub(crate) fn parse_manifest(text: &str) -> Result<ParsedManifest, toml::de::Err
         signals.push(Signal::SysCrate);
     }
     // `proc_macro` is the older spelling, which Cargo reads before the 2024
-    // edition.
+    // edition. Cargo also accepts a `proc-macro` element in `crate-type` (or
+    // its underscore spelling) inside `[lib]`.
     let proc_macro = lib
         .and_then(|lib| lib.get("proc-macro").or_else(|| lib.get("proc_macro")))
-        .and_then(Value::as_bool);
-    if proc_macro == Some(true) {
+        .and_then(Value::as_bool)
+        == Some(true);
+    let proc_macro_crate_type = lib.is_some_and(|lib| {
+        ["crate-type", "crate_type"].into_iter().any(|key| {
+            lib.get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("proc-macro")))
+        })
+    });
+    if proc_macro || proc_macro_crate_type {
         signals.push(Signal::ProcMacro);
     }
     if table.get("features").is_some_and(Value::is_table) {
@@ -1012,6 +1021,59 @@ workspace = { members = [\"a\"] }
                 .signals
                 .contains(&Signal::ProcMacro)
         );
+    }
+
+    #[test]
+    fn detects_proc_macro_in_crate_type_arrays() {
+        for text in [
+            "[lib]\ncrate-type = [\"proc-macro\"]\n",
+            "[lib]\ncrate_type = [\"proc-macro\"]\n",
+            "[lib]\ncrate-type = [\"cdylib\", \"proc-macro\"]\n",
+            "[lib]\ncrate_type = [\"rlib\", \"proc-macro\"]\n",
+            "lib.crate-type = [\"proc-macro\"]\n",
+            "lib = { crate-type = [\"proc-macro\"] }\n",
+        ] {
+            let manifest = parsed_manifest(text);
+            assert_eq!(manifest.signals, [Signal::ProcMacro], "{text}");
+            assert!(manifest.has_lib_table, "{text}");
+        }
+    }
+
+    #[test]
+    fn ignores_non_proc_macro_crate_type_values() {
+        for text in [
+            "[lib]\ncrate-type = [\"lib\"]\n",
+            "[lib]\ncrate-type = [\"rlib\", \"cdylib\"]\n",
+            "[lib]\ncrate-type = [\"proc_macro\"]\n",
+            "[lib]\ncrate-type = [\"proc-macro2\"]\n",
+            "[lib]\ncrate-type = [1, true]\n",
+            "[lib]\ncrate-type = \"proc-macro\"\n",
+            "[lib]\ncrate_type = \"proc-macro\"\n",
+            "[lib]\ncrate-type = true\n",
+        ] {
+            let manifest = parsed_manifest(text);
+            assert!(!manifest.signals.contains(&Signal::ProcMacro), "{text}");
+        }
+    }
+
+    #[test]
+    fn ignores_crate_type_outside_lib_section() {
+        for text in [
+            "[package]\nname = \"not-a-macro\"\ncrate-type = [\"proc-macro\"]\n",
+            "[package]\nname = \"not-a-macro\"\ncrate_type = [\"proc-macro\"]\n",
+            "[package.metadata]\ncrate-type = [\"proc-macro\"]\n",
+            "crate-type = [\"proc-macro\"]\n",
+            "[lib]\n[lib.metadata]\ncrate-type = [\"proc-macro\"]\n",
+        ] {
+            let manifest = parsed_manifest(text);
+            assert!(!manifest.signals.contains(&Signal::ProcMacro), "{text}");
+        }
+    }
+
+    #[test]
+    fn proc_macro_entry_and_crate_type_emit_one_signal() {
+        let manifest = parsed_manifest("[lib]\nproc-macro = true\ncrate-type = [\"proc-macro\"]\n");
+        assert_eq!(manifest.signals, [Signal::ProcMacro]);
     }
 
     #[test]

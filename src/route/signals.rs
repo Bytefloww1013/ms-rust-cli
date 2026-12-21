@@ -231,20 +231,29 @@ fn follows_extern_keyword(code: &str) -> bool {
         })
 }
 
-/// Parse `Cargo.toml` text into target tables and manifest signals.
+/// One parsed `Cargo.toml`: its TOML table and the manifest facts read from it.
+#[derive(Debug)]
+pub(crate) struct ParsedManifest {
+    /// The manifest parsed as a TOML table.
+    pub(crate) table: Table,
+    /// Target tables and signals read from `table`.
+    pub(crate) manifest: Manifest,
+}
+
+/// Parse `Cargo.toml` text into its TOML table and manifest facts.
 ///
 /// The `toml` crate parses the text, so dotted keys and inline tables count
 /// like table headers, and text inside a string never counts. Text that is
-/// not valid TOML gives no target tables and no signals. Cargo refuses to
-/// build such a manifest, so its text says nothing reliable about the
-/// package. `route --repo` already warns when the root manifest does not
-/// parse.
-pub(crate) fn parse_manifest(text: &str) -> Manifest {
-    let Ok(manifest) = toml::from_str::<Table>(text) else {
-        return Manifest::default();
-    };
-    let package = manifest.get("package").and_then(Value::as_table);
-    let lib = manifest.get("lib").and_then(Value::as_table);
+/// not valid TOML returns the TOML error. Cargo refuses to build such a
+/// manifest, so its text says nothing reliable about the package.
+///
+/// # Errors
+///
+/// Returns the `toml` parse error when `text` is not valid TOML.
+pub(crate) fn parse_manifest(text: &str) -> Result<ParsedManifest, toml::de::Error> {
+    let table = toml::from_str::<Table>(text)?;
+    let package = table.get("package").and_then(Value::as_table);
+    let lib = table.get("lib").and_then(Value::as_table);
     let mut signals = Vec::new();
     let package_name = package
         .and_then(|package| package.get("name"))
@@ -260,19 +269,20 @@ pub(crate) fn parse_manifest(text: &str) -> Manifest {
     if proc_macro == Some(true) {
         signals.push(Signal::ProcMacro);
     }
-    if manifest.get("features").is_some_and(Value::is_table) {
+    if table.get("features").is_some_and(Value::is_table) {
         signals.push(Signal::Features);
     }
-    if manifest.get("workspace").is_some_and(Value::is_table) {
+    if table.get("workspace").is_some_and(Value::is_table) {
         signals.push(Signal::Workspace);
     }
-    let bins = manifest.get("bin").and_then(Value::as_array);
-    Manifest {
+    let bins = table.get("bin").and_then(Value::as_array);
+    let manifest = Manifest {
         has_package: package.is_some(),
         has_lib_table: lib.is_some(),
         has_bin_table: bins.is_some_and(|bins| bins.iter().any(Value::is_table)),
         signals,
-    }
+    };
+    Ok(ParsedManifest { table, manifest })
 }
 
 /// Return `true` when source has an `unsafe` block or function.
@@ -464,6 +474,13 @@ mod tests {
         has_unsafe, parse_manifest, source_signals,
     };
     use crate::route::rules::Signal;
+
+    /// Parse a valid manifest in a test.
+    fn parsed_manifest(text: &str) -> Manifest {
+        parse_manifest(text)
+            .expect("test manifest is valid TOML")
+            .manifest
+    }
 
     #[test]
     fn detects_unsafe_blocks_and_functions() {
@@ -836,7 +853,7 @@ mod tests {
 
     #[test]
     fn parses_manifest_tables_and_proc_macro() {
-        let manifest = parse_manifest(
+        let manifest = parsed_manifest(
             "\
 [package]
 name = \"fixture-sys\"
@@ -868,7 +885,7 @@ members = []
 
     #[test]
     fn parses_binary_sections_and_ignores_comments() {
-        let manifest = parse_manifest(
+        let manifest = parsed_manifest(
             "\
 # [features]
 [package]
@@ -889,7 +906,7 @@ path = \"src/main.rs\"
             }
         );
         assert!(
-            !parse_manifest("[lib]\nproc-macro = false\n")
+            !parsed_manifest("[lib]\nproc-macro = false\n")
                 .signals
                 .contains(&Signal::ProcMacro)
         );
@@ -897,7 +914,7 @@ path = \"src/main.rs\"
 
     #[test]
     fn ignores_proc_macro_outside_lib_section() {
-        let manifest = parse_manifest(
+        let manifest = parsed_manifest(
             "\
 [package]
 name = \"not-a-macro\"
@@ -912,7 +929,7 @@ proc-macro = true
 
     #[test]
     fn ignores_a_workspace_header_inside_a_multi_line_string() {
-        let manifest = parse_manifest(
+        let manifest = parsed_manifest(
             "\
 [package]
 name = \"in-string\"
@@ -935,7 +952,7 @@ description = \"\"\"
 
     #[test]
     fn reads_dotted_keys_like_headers() {
-        let manifest = parse_manifest(
+        let manifest = parsed_manifest(
             "\
 package.name = \"foo-sys\"
 lib.proc-macro = true
@@ -961,7 +978,7 @@ workspace.members = [\"a\"]
 
     #[test]
     fn reads_inline_tables_like_headers() {
-        let manifest = parse_manifest(
+        let manifest = parsed_manifest(
             "\
 package = { name = \"foo-sys\" }
 lib = { proc-macro = true }
@@ -988,22 +1005,23 @@ workspace = { members = [\"a\"] }
 
     #[test]
     fn reads_the_older_proc_macro_spelling() {
-        let manifest = parse_manifest("[lib]\nproc_macro = true\n");
+        let manifest = parsed_manifest("[lib]\nproc_macro = true\n");
         assert_eq!(manifest.signals, [Signal::ProcMacro]);
         assert!(
-            !parse_manifest("[lib]\nproc_macro = false\n")
+            !parsed_manifest("[lib]\nproc_macro = false\n")
                 .signals
                 .contains(&Signal::ProcMacro)
         );
     }
 
     #[test]
-    fn invalid_toml_gives_no_manifest_facts() {
+    fn invalid_toml_returns_an_error() {
         for text in [
             "[package]\nname = \"broken-sys\"\n\n[features]\n\n[dependencies\n",
             "[package]\nname = \"twice-sys\"\n\n[package]\nversion = \"0.1.0\"\n",
         ] {
-            assert_eq!(parse_manifest(text), Manifest::default(), "{text}");
+            let error = parse_manifest(text).expect_err("invalid TOML must fail");
+            assert!(!error.message().is_empty(), "{text}");
         }
     }
 
@@ -1015,7 +1033,7 @@ workspace = { members = [\"a\"] }
             "[workspace.package]\nversion = \"0.1.0\"\n",
             "[workspace.lints.clippy]\nall = \"warn\"\n",
         ] {
-            assert_eq!(parse_manifest(text).signals, [Signal::Workspace], "{text}");
+            assert_eq!(parsed_manifest(text).signals, [Signal::Workspace], "{text}");
         }
     }
 }

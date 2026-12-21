@@ -296,27 +296,14 @@ pub(crate) fn parse_manifest(text: &str) -> Result<ParsedManifest, toml::de::Err
 
 /// Return `true` when source has an `unsafe` block or function.
 pub(crate) fn has_unsafe(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    while let Some(offset) = text[start..].find("unsafe") {
-        let index = start + offset;
-        let end = index + "unsafe".len();
-        let before_ok = index == 0 || !is_ident_byte(bytes[index - 1]);
-        let after_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
-        if before_ok && after_ok {
-            let rest = text[end..].trim_start();
-            if rest.starts_with('{')
-                || starts_with_keyword(rest, "fn")
-                || starts_with_keyword(rest, "extern")
-                || starts_with_keyword(rest, "impl")
-                || starts_with_keyword(rest, "trait")
-            {
-                return true;
-            }
-        }
-        start = end;
-    }
-    false
+    keyword_spans(text, "unsafe").any(|span| {
+        let rest = text[span.end..].trim_start();
+        rest.starts_with('{')
+            || starts_with_keyword(rest, "fn")
+            || starts_with_keyword(rest, "extern")
+            || starts_with_keyword(rest, "impl")
+            || starts_with_keyword(rest, "trait")
+    })
 }
 
 /// Return `true` when source crosses an FFI boundary.
@@ -497,9 +484,16 @@ mod tests {
         assert!(has_unsafe("pub unsafe fn call() {}"));
         assert!(has_unsafe("unsafe extern \"C\" fn call() {}"));
         assert!(has_unsafe("unsafe impl Send for Thing {}"));
+        assert!(has_unsafe("unsafe trait Marker {}"));
+        assert!(has_unsafe("unsafe\nfn call() {}"));
+        assert!(has_unsafe("unsafe\n  {\n    *ptr = 1;\n  }"));
         assert!(!has_unsafe("fn safe() {}"));
         assert!(!has_unsafe("#[forbid(unsafe_code)]"));
         assert!(!has_unsafe("let unsafe_value = 1;"));
+        assert!(!has_unsafe("let my_unsafe = 1;"));
+        assert!(!has_unsafe("unsafe_code!();"));
+        assert!(!has_unsafe("unsafe()"));
+        assert!(!has_unsafe("unsafe"));
     }
 
     #[test]

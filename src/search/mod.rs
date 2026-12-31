@@ -115,7 +115,7 @@ pub fn search<'a>(corpus: &'a Corpus, query: &str, options: &SearchOptions) -> V
 
 /// Return the cached index for the embedded corpus, or a temporary index for
 /// `corpus`.
-fn index_for(corpus: &Corpus) -> Cow<'_, SearchIndex> {
+pub(super) fn index_for(corpus: &Corpus) -> Cow<'_, SearchIndex> {
     if std::ptr::eq(corpus, crate::corpus::corpus()) {
         Cow::Borrowed(&INDEX)
     } else {
@@ -125,7 +125,7 @@ fn index_for(corpus: &Corpus) -> Cow<'_, SearchIndex> {
 
 /// Structured query exact ids and scored terms evaluated by [`SearchIndex`].
 #[derive(Debug, Default)]
-struct Query {
+pub(super) struct Query {
     /// Unique stemmed terms in first-seen order.
     terms: Vec<String>,
     /// Guideline ids named directly by the query.
@@ -142,7 +142,7 @@ impl Query {
     }
 
     /// Build a structured query from `id_words` and `scored_words`.
-    fn from_words<'a, 'b>(
+    pub(super) fn from_words<'a, 'b>(
         id_words: impl IntoIterator<Item = &'a str>,
         scored_words: impl IntoIterator<Item = &'b str>,
     ) -> Self {
@@ -163,11 +163,22 @@ impl Query {
             single_word,
         }
     }
+
+    /// Return the guideline ids that the query names directly.
+    pub(super) fn exact_ids(&self) -> &HashSet<GuidelineId> {
+        &self.exact_ids
+    }
+
+    /// Return `true` when `word` is eligible to match an exact guideline id
+    /// under this query.
+    pub(super) fn is_exact_id_candidate(&self, word: &str) -> bool {
+        is_exact_id_candidate(word, self.single_word)
+    }
 }
 
 /// One scored search candidate and the index position of its entry.
 #[derive(Debug)]
-struct RankedMatch<'a> {
+pub(super) struct RankedMatch<'a> {
     /// Index into [`SearchIndex::entries`] and upstream corpus order.
     index: usize,
     /// Matched guideline.
@@ -178,9 +189,21 @@ struct RankedMatch<'a> {
     exact_id: bool,
 }
 
+impl<'a> RankedMatch<'a> {
+    /// Return the matched guideline.
+    pub(super) fn guideline(&self) -> &'a Guideline {
+        self.guideline
+    }
+
+    /// Return the relevance score.
+    pub(super) fn score(&self) -> f64 {
+        self.score
+    }
+}
+
 /// Precomputed term counts for every guideline in a corpus.
 #[derive(Debug, Clone)]
-struct SearchIndex {
+pub(super) struct SearchIndex {
     /// Indexed guidelines in upstream order.
     entries: Vec<IndexedGuideline>,
     /// Number of guidelines in the indexed corpus.
@@ -227,7 +250,7 @@ impl SearchIndex {
     }
 
     /// Rank guidelines matching `query` in `corpus`, best first.
-    fn rank<'a>(
+    pub(super) fn rank<'a>(
         &self,
         corpus: &'a Corpus,
         query: &Query,
@@ -273,6 +296,13 @@ impl SearchIndex {
         });
         hits.truncate(limit);
         hits
+    }
+
+    /// Return `true` when the entry for `ranked` contains stemmed `term`.
+    pub(super) fn ranked_contains(&self, ranked: &RankedMatch<'_>, term: &str) -> bool {
+        self.entries
+            .get(ranked.index)
+            .is_some_and(|entry| entry.contains(term))
     }
 }
 
@@ -345,7 +375,7 @@ fn term_counts(text: &str) -> HashMap<String, usize> {
 }
 
 /// Tokenize and filter `text` into lowercase unstemmed terms.
-fn raw_tokens(text: &str) -> Vec<String> {
+pub(super) fn raw_tokens(text: &str) -> Vec<String> {
     let lowered = text.to_lowercase();
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -409,7 +439,7 @@ fn is_exact_id_candidate(word: &str, single_word: bool) -> bool {
 const IRREGULAR_STEMS: &[(&str, &str)] = &[("alias", "alias"), ("panicking", "panic")];
 
 /// Strip simple English plural, `ing`, and `ed` suffixes and normalize silent `e`.
-fn stem(token: &str) -> String {
+pub(super) fn stem(token: &str) -> String {
     if let Some((_, irregular)) = IRREGULAR_STEMS.iter().find(|(word, _)| *word == token) {
         return (*irregular).to_owned();
     }

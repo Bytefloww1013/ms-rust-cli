@@ -6,10 +6,7 @@
 
 use std::collections::HashSet;
 
-use super::{
-    IndexedGuideline, Query, RankedMatch, SearchIndex, index_for, is_exact_id_candidate,
-    raw_tokens, stem,
-};
+use super::{Query, RankedMatch, SearchIndex, index_for, raw_tokens, stem};
 use crate::corpus::{Corpus, Guideline, GuidelineId};
 
 /// Maximum number of hits that each task search routes to guidelines.
@@ -373,10 +370,10 @@ pub(crate) fn task_matches<'a>(corpus: &'a Corpus, task: &str) -> Vec<TaskMatch<
         &query,
         &words,
         TASK_SCORE_RATIO,
-        Some(&query.exact_ids),
+        Some(query.exact_ids()),
         &mut matches,
     );
-    let Some(leftover) = leftover_words(corpus, &words, &query.exact_ids) else {
+    let Some(leftover) = leftover_words(corpus, &words, query.exact_ids()) else {
         return matches;
     };
     let leftover_query = Query::from_words(
@@ -421,18 +418,18 @@ fn add_task_pass<'a>(
     matches: &mut Vec<TaskMatch<'a>>,
 ) {
     let ranked = index.rank(corpus, query, None, TASK_HITS);
-    let top_score = ranked.iter().map(|hit| hit.score).reduce(f64::max);
+    let top_score = ranked.iter().map(RankedMatch::score).reduce(f64::max);
     let floor = top_score.map_or(TASK_MIN_SCORE, |top| TASK_MIN_SCORE.max(top * ratio));
     for hit in ranked {
-        let is_exempt = exempt.is_some_and(|ids| ids.contains(&hit.guideline.id));
-        if !is_exempt && hit.score < floor {
+        let is_exempt = exempt.is_some_and(|ids| ids.contains(&hit.guideline().id));
+        if !is_exempt && hit.score() < floor {
             continue;
         }
         let Some(provenance) = provenance(index, &hit, query, words) else {
             continue;
         };
         matches.push(TaskMatch {
-            guideline: hit.guideline,
+            guideline: hit.guideline(),
             provenance,
         });
     }
@@ -445,23 +442,13 @@ fn provenance(
     query: &Query,
     words: &[String],
 ) -> Option<MatchProvenance> {
-    let entry = index.entries.get(ranked.index)?;
-    provenance_for_guideline(entry, &ranked.guideline.id, words, query)
-}
-
-/// Return why `entry` matched `query`, or `None` when no word does.
-fn provenance_for_guideline(
-    entry: &IndexedGuideline,
-    guideline_id: &GuidelineId,
-    words: &[String],
-    query: &Query,
-) -> Option<MatchProvenance> {
-    let exact_id = query.exact_ids.contains(guideline_id);
+    let guideline_id = &ranked.guideline().id;
+    let exact_id = query.exact_ids().contains(guideline_id);
     let mut matched: Vec<String> = Vec::new();
     for raw in words {
         let id_word = trim_word_boundary(raw);
         if exact_id
-            && is_exact_id_candidate(id_word, query.single_word)
+            && query.is_exact_id_candidate(id_word)
             && GuidelineId::parse(id_word).as_ref() == Some(guideline_id)
         {
             let lower = id_word.to_lowercase();
@@ -471,7 +458,7 @@ fn provenance_for_guideline(
             continue;
         }
         for token in raw_tokens(raw) {
-            if entry.contains(&stem(&token)) && !matched.contains(&token) {
+            if index.ranked_contains(ranked, &stem(&token)) && !matched.contains(&token) {
                 matched.push(token);
             }
         }
@@ -774,8 +761,8 @@ mod tests {
         assert!(!matched.provenance.exact_id);
         assert_eq!(matched.provenance.words, ["static", "verification"]);
 
-        let matches = task_matches(corpus(), "\u{e9}M-UNSAFE");
-        let unsafe_match = matches
+        let unsafe_matches = task_matches(corpus(), "\u{e9}M-UNSAFE");
+        let unsafe_match = unsafe_matches
             .iter()
             .find(|matched| matched.guideline.id.as_str() == "M-UNSAFE")
             .expect("M-UNSAFE matches the unsafe token");

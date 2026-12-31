@@ -1,6 +1,5 @@
 //! Evidence-based routing from task text, source files, and repositories.
 
-mod rules;
 mod scan;
 mod signals;
 
@@ -13,7 +12,7 @@ use crate::corpus::Corpus;
 use crate::error::CliError;
 use crate::search::task_matches;
 
-use rules::{RULES, Signal, Target};
+use signals::{RULES, SignalSet, Target};
 
 pub(crate) use scan::MAX_RS_FILES;
 
@@ -144,7 +143,7 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
 
     apply_signals(
         corpus,
-        &scanned.signals,
+        scanned.signals,
         request.expand,
         &mut guideline_reasons,
         &mut topic_reasons,
@@ -171,13 +170,13 @@ fn add_reason(reasons: &mut HashMap<String, Vec<String>>, id: &str, reason: &str
 /// Apply every rule whose signal was detected.
 fn apply_signals(
     corpus: &Corpus,
-    detected: &[Signal],
+    detected: SignalSet,
     expand: bool,
     guideline_reasons: &mut HashMap<String, Vec<String>>,
     topic_reasons: &mut HashMap<String, Vec<String>>,
 ) {
     for rule in RULES {
-        if !detected.contains(&rule.signal) {
+        if !detected.contains(rule.signal) {
             continue;
         }
         for target in rule.targets {

@@ -702,7 +702,7 @@ enum ReprItem {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{RULES, Signal, Target, source_signals as detect_source_signals};
+    use super::{RULES, Signal, SignalSet, Target, source_signals as detect_source_signals};
     use crate::corpus::corpus;
 
     /// Return every source signal in enum order for test assertions.
@@ -1324,6 +1324,25 @@ mod tests {
             );
             assert_ne!(rule.reason.trim(), "");
             assert!(!rule.reason.contains('\n'), "reason is not one line");
+        }
+    }
+
+    #[test]
+    fn signal_set_has_one_distinct_bit_per_signal_and_lists_every_rule() {
+        let mut bits = HashSet::new();
+        for signal in SignalSet::ALL {
+            assert!(
+                bits.insert(SignalSet::bit(signal)),
+                "duplicate bit for {signal:?}"
+            );
+        }
+        assert_eq!(bits.len(), SignalSet::ALL.len());
+        for rule in RULES {
+            assert!(
+                SignalSet::ALL.contains(&rule.signal),
+                "rule signal {:?} missing from SignalSet::ALL",
+                rule.signal
+            );
         }
     }
 }

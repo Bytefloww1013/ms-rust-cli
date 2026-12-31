@@ -47,12 +47,13 @@ pub(super) fn scan(files: &[PathBuf], repo: Option<&Path>) -> Result<ScanResult,
         explicit: HashMap::new(),
     };
     for path in files {
-        let text = read_file(path)?;
         let manifest = match file_kind(path) {
             FileKind::Manifest => {
+                let text = read_file(path)?;
                 collect_manifest_signals(path, &text, &mut state.signals, &mut state.warnings)
             }
             FileKind::RustSource => {
+                let text = read_file(path)?;
                 state.signals.merge(signals::source_signals(&text));
                 if is_in_tests_directory(path) {
                     state.signals.insert(Signal::TestsDirectory);
@@ -138,7 +139,12 @@ fn collect_manifest_signals(
 ) -> Option<Table> {
     match parse_manifest(text) {
         Ok(parsed) => {
-            signals.merge(package_target_signals(&parsed.manifest, path.parent()));
+            let resolved = fs::canonicalize(path).ok();
+            let dir = resolved
+                .as_deref()
+                .and_then(Path::parent)
+                .or_else(|| path.parent());
+            signals.merge(package_target_signals(&parsed.manifest, dir));
             signals.merge(parsed.manifest.signals);
             Some(parsed.table)
         }
@@ -1092,6 +1098,15 @@ workspace = { members = [\"a\"] }
             assert_signals(result.signals, &[]);
             assert_eq!(result.warnings, Vec::<String>::new());
         }
+        let binary = dir.write_bytes("notes.bin", &[0xff, 0xfe, b'\n']);
+        let result = scan(&[binary], None).expect("explicit non-UTF-8 non-Rust file is ignored");
+        assert_signals(result.signals, &[]);
+        assert_eq!(result.warnings, Vec::<String>::new());
+
+        let missing = dir.path().join("missing.md");
+        let result = scan(&[missing], None).expect("missing non-Rust explicit file is ignored");
+        assert_signals(result.signals, &[]);
+        assert_eq!(result.warnings, Vec::<String>::new());
     }
 
     #[test]
@@ -1145,6 +1160,28 @@ workspace = { members = [\"a\"] }
             combined.warnings
         );
         assert_signals(combined.signals, &[]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_symlinked_root_manifest_keeps_package_target_signals_with_repo() {
+        use std::os::unix::fs::symlink;
+
+        let repo = TestDir::new("explicit-symlink-manifest-repo");
+        repo.write("Cargo.toml", "[package]\nname = \"root\"\n\n[features]\n");
+        repo.write("src/lib.rs", "pub unsafe fn ok() {}\n");
+        let elsewhere = TestDir::new("explicit-symlink-manifest-elsewhere");
+        let link = elsewhere.path().join("Cargo.toml");
+        symlink(repo.path().join("Cargo.toml"), &link).expect("creates manifest symlink");
+
+        let repo_only = scan_repo(&repo);
+        let combined = scan(&[link], Some(repo.path())).expect("combined scan succeeds");
+        assert_eq!(combined.warnings, repo_only.warnings);
+        assert_eq!(combined.signals, repo_only.signals);
+        assert_signals(
+            combined.signals,
+            &[Signal::UnsafeCode, Signal::LibraryTarget, Signal::Features],
+        );
     }
 
     #[test]

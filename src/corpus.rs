@@ -93,14 +93,18 @@ pub struct Section {
     pub title: String,
     /// Guidelines in upstream order.
     pub guidelines: Vec<Guideline>,
+    /// Canonical slug computed from the title at parse time.
+    #[serde(skip)]
+    slug: String,
 }
 
 impl Section {
-    /// Convert the title to a lowercase hyphen-separated slug.
+    /// Return the stored lowercase hyphen-separated slug.
     ///
-    /// Each run of non-alphanumeric characters becomes one hyphen, and leading
-    /// or trailing hyphens are dropped. For example, `Libraries / UX Guidelines`
-    /// becomes `libraries-ux-guidelines`.
+    /// The slug is computed from the title at parse time: each run of
+    /// non-alphanumeric characters becomes one hyphen, and leading or trailing
+    /// hyphens are dropped. For example, `Libraries / UX Guidelines` becomes
+    /// `libraries-ux-guidelines`.
     ///
     /// # Examples
     ///
@@ -115,13 +119,8 @@ impl Section {
     /// assert_eq!(section.slug(), "libraries-ux-guidelines");
     /// ```
     #[must_use]
-    pub fn slug(&self) -> String {
-        let lower = self.title.to_lowercase();
-        lower
-            .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("-")
+    pub fn slug(&self) -> &str {
+        &self.slug
     }
 
     /// Return `true` when this section's slug matches `query`.
@@ -134,8 +133,18 @@ impl Section {
             return false;
         }
         let slug = self.slug();
-        slug == wanted || strip_guidelines_suffix(&slug) == Some(wanted.as_str())
+        slug == wanted.as_str() || strip_guidelines_suffix(slug) == Some(wanted.as_str())
     }
+}
+
+/// Convert a section title to a lowercase hyphen-separated slug.
+fn slug_from_title(title: &str) -> String {
+    let lower = title.to_lowercase();
+    lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// Remove one trailing `-guidelines` suffix when the remaining name is not empty.
@@ -316,7 +325,7 @@ impl Corpus {
     /// Panics when no section has that title. Guideline section titles always
     /// come from the parsed corpus.
     #[must_use]
-    pub(crate) fn section_slug(&self, title: &str) -> String {
+    pub(crate) fn section_slug(&self, title: &str) -> &str {
         self.sections
             .iter()
             .find(|section| section.title == title)
@@ -349,14 +358,23 @@ impl Corpus {
         rank_names(
             self.guidelines()
                 .map(|guideline| guideline.id.as_str().to_owned())
-                .chain(self.sections().iter().map(Section::slug)),
+                .chain(
+                    self.sections()
+                        .iter()
+                        .map(|section| section.slug().to_owned()),
+                ),
             query,
         )
     }
 
     /// Return up to five nearest section slugs for `query`.
     pub(crate) fn topic_suggestions(&self, query: &str) -> Vec<String> {
-        rank_names(self.sections().iter().map(Section::slug), query)
+        rank_names(
+            self.sections()
+                .iter()
+                .map(|section| section.slug().to_owned()),
+            query,
+        )
     }
 }
 
@@ -551,6 +569,7 @@ fn parse_section(title: &str, lines: &[&str]) -> Section {
     Section {
         title: title.to_owned(),
         guidelines,
+        slug: slug_from_title(title),
     }
 }
 
@@ -643,7 +662,7 @@ fn extract_tag(line: &str, tag: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FenceState, MAX_SUGGESTIONS, corpus};
+    use super::{Corpus, FenceState, MAX_SUGGESTIONS, corpus};
 
     #[test]
     fn fence_state_accepts_four_spaces_after_blockquote_marker() {
@@ -710,5 +729,35 @@ mod tests {
                 .any(|name| name == "M-OOBE")
         );
         assert_eq!(corpus().suggestions("M-NOPE").len(), MAX_SUGGESTIONS);
+    }
+
+    #[test]
+    fn duplicate_slugs_resolve_to_first_section_in_upstream_order() {
+        let parsed = Corpus::parse("---\n\n# A B Guidelines\n\n# A-B-Guidelines\n");
+        assert_eq!(parsed.sections().len(), 2);
+        assert_eq!(parsed.sections()[0].slug(), "a-b-guidelines");
+        assert_eq!(parsed.sections()[1].slug(), "a-b-guidelines");
+        assert_eq!(
+            parsed
+                .section_by_slug("a-b-guidelines")
+                .map(|section| section.title.as_str()),
+            Some("A B Guidelines")
+        );
+        assert_eq!(
+            parsed
+                .section_by_slug(" A-B ")
+                .map(|section| section.title.as_str()),
+            Some("A B Guidelines")
+        );
+    }
+
+    #[test]
+    fn section_serialization_skips_the_stored_slug() {
+        let parsed = Corpus::parse("---\n\n# A B\n");
+        let value = serde_json::to_value(&parsed.sections()[0]).expect("section serializes");
+        let object = value.as_object().expect("section is an object");
+        assert_eq!(object.len(), 2);
+        assert!(object.contains_key("title"));
+        assert!(object.contains_key("guidelines"));
     }
 }

@@ -194,7 +194,7 @@ fn apply_signals(
                                 add_reason(guideline_reasons, guideline.id.as_str(), rule.reason);
                             }
                         } else {
-                            add_reason(topic_reasons, &section.slug(), rule.reason);
+                            add_reason(topic_reasons, section.slug(), rule.reason);
                         }
                     }
                 }
@@ -208,7 +208,7 @@ fn build_topics(corpus: &Corpus, reasons: &HashMap<String, Vec<String>>) -> Vec<
     let mut topics: Vec<(usize, RouteTopic)> = Vec::new();
     for (order, section) in corpus.sections().iter().enumerate() {
         let slug = section.slug();
-        let Some(entry_reasons) = reasons.get(&slug) else {
+        let Some(entry_reasons) = reasons.get(slug) else {
             continue;
         };
         if entry_reasons.is_empty() {
@@ -217,7 +217,7 @@ fn build_topics(corpus: &Corpus, reasons: &HashMap<String, Vec<String>>) -> Vec<
         topics.push((
             order,
             RouteTopic {
-                slug,
+                slug: slug.to_owned(),
                 title: section.title.clone(),
                 count: section.guidelines.len(),
                 reasons: entry_reasons.clone(),
@@ -254,7 +254,7 @@ fn build_entries(
                 id: guideline.id.as_str().to_owned(),
                 title: guideline.title.clone(),
                 why: guideline.why.clone(),
-                section: corpus.section_slug(&guideline.section),
+                section: corpus.section_slug(&guideline.section).to_owned(),
                 reasons: entry_reasons.clone(),
             },
         ));
@@ -280,7 +280,7 @@ fn build_entries(
                 id: guideline.id.as_str().to_owned(),
                 title: guideline.title.clone(),
                 why: guideline.why.clone(),
-                section: slug.clone(),
+                section: slug.to_owned(),
             });
         }
     }

@@ -114,6 +114,13 @@ fn exact_id_query_word_ranks_first_with_or_without_prefix() {
 }
 
 #[test]
+fn unicode_letter_before_an_id_keeps_token_ranking_without_exact_id_priority() {
+    let plain = search(corpus(), "unsafe", &SearchOptions::default());
+    let prefixed = search(corpus(), "\u{e9}M-UNSAFE", &SearchOptions::default());
+    assert_eq!(prefixed, plain);
+}
+
+#[test]
 fn exact_id_priority_does_not_change_relevance_score() {
     let exact = search(corpus(), "M-APP-ERROR", &SearchOptions::default());
     assert_eq!(

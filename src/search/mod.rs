@@ -1,9 +1,11 @@
 //! Full-text search over the embedded guidelines corpus.
 //!
-//! The module tokenizes and stems guideline fields, weights matches by field,
-//! and returns deterministic ranked hits. It uses the standard library only and
-//! does not depend on command-line parsing or output rendering.
+//! The module owns generic query parsing, tokenization, stemming, and field
+//! weighting. It returns deterministic ranked hits and leaves Task Match policy
+//! to the `task` submodule. It uses the standard library only and does not
+//! depend on command-line parsing or output rendering.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -11,7 +13,7 @@ use crate::corpus::{Corpus, Guideline, GuidelineId};
 
 mod task;
 
-pub(crate) use task::task_matches;
+pub(crate) use task::{MatchProvenance, TaskMatch, task_matches};
 
 /// Default maximum number of search hits.
 pub const DEFAULT_LIMIT: usize = 10;
@@ -32,44 +34,6 @@ const TITLE_WEIGHT: f64 = 8.0;
 const WHY_WEIGHT: f64 = 3.0;
 const BODY_WEIGHT: f64 = 1.0;
 const K1: f64 = 1.2;
-
-/// Minimum score fraction of the top task hit required to keep a hit.
-///
-/// Guideline ids that the task names are exempt from the floor but still count
-/// as the top hit, so naming an id does not lower the floor for the other hits.
-///
-/// Chosen from the ten-task check: `0.4` keeps related multi-hit groups such
-/// as `M-LOG-OVERHEAD` (0.49) and `M-LOG-NOT-PRINT` (0.42) for `"add logging
-/// to the http client"` and `M-PANIC-ON-BUG` (0.56) for `"managing errors in
-/// libraries"`, while dropping weak tail hits such as `M-OOBE` (0.32),
-/// `M-CARGO-WORKSPACE` (0.16), and `M-UNSOUND` (0.10).
-const TASK_SCORE_RATIO: f64 = 0.4;
-
-/// Minimum score fraction of the top hit required to keep a hit for the task
-/// words outside the guideline ids that the task names.
-///
-/// These words get their own search, so the high score of a named id does not
-/// set their floor. The ratio is stricter than [`TASK_SCORE_RATIO`]. For
-/// `"set target-cpu for release builds"`, the words `for release builds` score
-/// `M-BUILD-RESULT` at 46.69 and `M-SHRINK-TO-FIT` at 18.97, a fraction of
-/// 0.41, so `0.4` would select `M-SHRINK-TO-FIT`. `0.5` sets the floor at 23.34
-/// and drops it. For `"static-verification for unsafe code"`, `0.5` still
-/// keeps `M-UNSAFE`, the top hit, and `M-UNSAFE-IMPLIES-UB` at 0.98 of it.
-/// The cost is some secondary hits that `0.4` keeps: for
-/// `"M-STATIC-VERIFICATION add logging to the http client"`, `0.5` drops
-/// `M-LOG-OVERHEAD` (0.49) and `M-LOG-NOT-PRINT` (0.42).
-const TASK_LEFTOVER_SCORE_RATIO: f64 = 0.5;
-
-/// Minimum absolute search score required to keep a task hit.
-///
-/// In this 90-guideline corpus a single body match scores at most about 4.1
-/// (`BODY_WEIGHT * idf(df=1)`), and repeated body hits on rare terms (`miri`,
-/// `ohno`, `tracing`, `mock`, `clippy`) score 6.08 to 6.59. A single `<why>`
-/// match clears `6.0` only for a word in at most 11 guidelines, and a single
-/// title match only for a word in at most 42. Setting the floor at `6.0` drops
-/// body-only noise such as `"add a CLI flag"` (`M-TEST-UTIL` at 4.94,
-/// `M-LOG-NOT-PRINT` at 4.11) while keeping those rare-term matches.
-const TASK_MIN_SCORE: f64 = 6.0;
 
 /// English words ignored during tokenization.
 const STOP_WORDS: &[&str] = &[
@@ -111,24 +75,6 @@ pub struct Hit<'a> {
     pub score: f64,
 }
 
-/// One guideline selected from free-form task text with its Match Provenance.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TaskMatch<'a> {
-    /// Matched guideline from the searched corpus.
-    pub(crate) guideline: &'a Guideline,
-    /// Explanation of why the guideline was selected.
-    pub(crate) provenance: MatchProvenance,
-}
-
-/// Explanation of why a Task Match was selected.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MatchProvenance {
-    /// Whether the task named the guideline id directly.
-    pub(crate) exact_id: bool,
-    /// Query words that matched the guideline, in first-seen lowercase form.
-    pub(crate) words: Vec<String>,
-}
-
 /// Search `corpus` for guidelines matching `query`, best first.
 ///
 /// Matching ignores case and applies a simple suffix stemmer to both the query
@@ -137,7 +83,9 @@ pub(crate) struct MatchProvenance {
 /// upstream corpus order. A query word equal to a guideline id puts that
 /// guideline first, ahead of relevance order: words starting with `M-`, words
 /// containing a hyphen, and the only word of a single-word query are matched as
-/// ids, with or without the `M-` prefix.
+/// ids, with or without the `M-` prefix. Both ends of an id word are trimmed of
+/// every character that is not a Unicode alphanumeric or `-`, so `(M-UNSAFE)`
+/// names the id while `éM-UNSAFE` does not.
 ///
 /// # Examples
 ///
@@ -154,29 +102,30 @@ pub(crate) struct MatchProvenance {
 #[must_use]
 pub fn search<'a>(corpus: &'a Corpus, query: &str, options: &SearchOptions) -> Vec<Hit<'a>> {
     let query = Query::parse(query);
-    with_index(corpus, |index| {
-        index
-            .rank(corpus, &query, options.topic.as_deref(), options.limit)
-            .into_iter()
-            .map(|ranked| Hit {
-                guideline: ranked.guideline,
-                score: ranked.score,
-            })
-            .collect()
-    })
+    let index = index_for(corpus);
+    index
+        .rank(corpus, &query, options.topic.as_deref(), options.limit)
+        .into_iter()
+        .map(|ranked| Hit {
+            guideline: ranked.guideline,
+            score: ranked.score,
+        })
+        .collect()
 }
 
-/// Run `inspect` with the cached embedded index or a temporary index for `corpus`.
-fn with_index<T>(corpus: &Corpus, inspect: impl FnOnce(&SearchIndex) -> T) -> T {
-    let local_index =
-        (!std::ptr::eq(corpus, crate::corpus::corpus())).then(|| SearchIndex::build(corpus));
-    let index = local_index.as_ref().unwrap_or(&INDEX);
-    inspect(index)
+/// Return the cached index for the embedded corpus, or a temporary index for
+/// `corpus`.
+pub(super) fn index_for(corpus: &Corpus) -> Cow<'_, SearchIndex> {
+    if std::ptr::eq(corpus, crate::corpus::corpus()) {
+        Cow::Borrowed(&INDEX)
+    } else {
+        Cow::Owned(SearchIndex::build(corpus))
+    }
 }
 
 /// Structured query exact ids and scored terms evaluated by [`SearchIndex`].
 #[derive(Debug, Default)]
-struct Query {
+pub(super) struct Query {
     /// Unique stemmed terms in first-seen order.
     terms: Vec<String>,
     /// Guideline ids named directly by the query.
@@ -193,13 +142,13 @@ impl Query {
     }
 
     /// Build a structured query from `id_words` and `scored_words`.
-    fn from_words<'a, 'b>(
+    pub(super) fn from_words<'a, 'b>(
         id_words: impl IntoIterator<Item = &'a str>,
         scored_words: impl IntoIterator<Item = &'b str>,
     ) -> Self {
         let id_words: Vec<&str> = id_words
             .into_iter()
-            .map(trim_id_punctuation)
+            .map(task::trim_word_boundary)
             .filter(|word| !word.is_empty())
             .collect();
         let single_word = id_words.len() == 1;
@@ -214,11 +163,22 @@ impl Query {
             single_word,
         }
     }
+
+    /// Return the guideline ids that the query names directly.
+    pub(super) fn exact_ids(&self) -> &HashSet<GuidelineId> {
+        &self.exact_ids
+    }
+
+    /// Return `true` when `word` is eligible to match an exact guideline id
+    /// under this query.
+    pub(super) fn is_exact_id_candidate(&self, word: &str) -> bool {
+        is_exact_id_candidate(word, self.single_word)
+    }
 }
 
 /// One scored search candidate and the index position of its entry.
 #[derive(Debug)]
-struct RankedMatch<'a> {
+pub(super) struct RankedMatch<'a> {
     /// Index into [`SearchIndex::entries`] and upstream corpus order.
     index: usize,
     /// Matched guideline.
@@ -229,9 +189,21 @@ struct RankedMatch<'a> {
     exact_id: bool,
 }
 
+impl<'a> RankedMatch<'a> {
+    /// Return the matched guideline.
+    pub(super) fn guideline(&self) -> &'a Guideline {
+        self.guideline
+    }
+
+    /// Return the relevance score.
+    pub(super) fn score(&self) -> f64 {
+        self.score
+    }
+}
+
 /// Precomputed term counts for every guideline in a corpus.
-#[derive(Debug)]
-struct SearchIndex {
+#[derive(Debug, Clone)]
+pub(super) struct SearchIndex {
     /// Indexed guidelines in upstream order.
     entries: Vec<IndexedGuideline>,
     /// Number of guidelines in the indexed corpus.
@@ -278,7 +250,7 @@ impl SearchIndex {
     }
 
     /// Rank guidelines matching `query` in `corpus`, best first.
-    fn rank<'a>(
+    pub(super) fn rank<'a>(
         &self,
         corpus: &'a Corpus,
         query: &Query,
@@ -326,21 +298,16 @@ impl SearchIndex {
         hits
     }
 
-    /// Return the Match Provenance for one ranked hit of `query`.
-    fn provenance(
-        &self,
-        ranked: &RankedMatch<'_>,
-        query: &Query,
-        words: &[String],
-    ) -> Option<MatchProvenance> {
+    /// Return `true` when the entry for `ranked` contains stemmed `term`.
+    pub(super) fn ranked_contains(&self, ranked: &RankedMatch<'_>, term: &str) -> bool {
         self.entries
-            .get(ranked.index)?
-            .provenance(&ranked.guideline.id, words, query)
+            .get(ranked.index)
+            .is_some_and(|entry| entry.contains(term))
     }
 }
 
 /// Term counts for one guideline, split by field.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct IndexedGuideline {
     /// Term counts from the guideline id.
     id: HashMap<String, usize>,
@@ -378,40 +345,6 @@ impl IndexedGuideline {
             + field_score(&self.why, term, WHY_WEIGHT)
             + field_score(&self.body, term, BODY_WEIGHT)
     }
-
-    /// Return why this indexed guideline matched `query`, or `None` when no
-    /// word does.
-    fn provenance(
-        &self,
-        guideline_id: &GuidelineId,
-        words: &[String],
-        query: &Query,
-    ) -> Option<MatchProvenance> {
-        let exact_id = query.exact_ids.contains(guideline_id);
-        let mut matched: Vec<String> = Vec::new();
-        for raw in words {
-            let id_word = trim_id_punctuation(raw);
-            if exact_id
-                && is_exact_id_candidate(id_word, query.single_word)
-                && GuidelineId::parse(id_word).as_ref() == Some(guideline_id)
-            {
-                let lower = id_word.to_lowercase();
-                if !matched.contains(&lower) {
-                    matched.push(lower);
-                }
-                continue;
-            }
-            for token in raw_tokens(raw) {
-                if self.contains(&stem(&token)) && !matched.contains(&token) {
-                    matched.push(token);
-                }
-            }
-        }
-        (!matched.is_empty()).then_some(MatchProvenance {
-            exact_id,
-            words: matched,
-        })
-    }
 }
 
 /// Score one term in one field with saturated term frequency.
@@ -442,7 +375,7 @@ fn term_counts(text: &str) -> HashMap<String, usize> {
 }
 
 /// Tokenize and filter `text` into lowercase unstemmed terms.
-fn raw_tokens(text: &str) -> Vec<String> {
+pub(super) fn raw_tokens(text: &str) -> Vec<String> {
     let lowered = text.to_lowercase();
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -490,11 +423,6 @@ fn query_terms<'a>(words: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     terms
 }
 
-/// Trim non-id punctuation from both ends of a query word.
-fn trim_id_punctuation(word: &str) -> &str {
-    word.trim_matches(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
-}
-
 /// Return `true` when `word` is eligible to match as an exact guideline id.
 fn is_exact_id_candidate(word: &str, single_word: bool) -> bool {
     single_word
@@ -511,7 +439,7 @@ fn is_exact_id_candidate(word: &str, single_word: bool) -> bool {
 const IRREGULAR_STEMS: &[(&str, &str)] = &[("alias", "alias"), ("panicking", "panic")];
 
 /// Strip simple English plural, `ing`, and `ed` suffixes and normalize silent `e`.
-fn stem(token: &str) -> String {
+pub(super) fn stem(token: &str) -> String {
     if let Some((_, irregular)) = IRREGULAR_STEMS.iter().find(|(word, _)| *word == token) {
         return (*irregular).to_owned();
     }
@@ -572,8 +500,10 @@ fn collapse_doubled_consonant(stem: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchOptions, search, stem, tokenize};
-    use crate::corpus::Corpus;
+    use std::borrow::Cow;
+
+    use super::{Query, SearchOptions, index_for, search, stem, tokenize};
+    use crate::corpus::{Corpus, GuidelineId};
 
     #[test]
     fn tokenizer_lowercases_stems_and_drops_stop_words() {
@@ -738,5 +668,45 @@ Shared body.
         let exact = search(&parsed, "m-first shared", &SearchOptions::default());
         let exact_ids: Vec<&str> = exact.iter().map(|hit| hit.guideline.id.as_str()).collect();
         assert_eq!(exact_ids, ["M-FIRST", "M-SECOND"]);
+    }
+
+    #[test]
+    fn index_for_borrows_the_embedded_index_and_owns_local_indexes() {
+        assert!(matches!(
+            index_for(crate::corpus::corpus()),
+            Cow::Borrowed(_)
+        ));
+        let parsed = Corpus::parse(
+            "\
+# Test
+
+---
+
+# Section
+
+## Rule (M-RULE) { #M-RULE }
+
+<why>reason</why>
+
+Body.
+",
+        );
+        assert!(matches!(index_for(&parsed), Cow::Owned(_)));
+    }
+
+    #[test]
+    fn query_trims_id_words_at_unicode_word_boundaries() {
+        let ascii = Query::from_words(["M-APP-ERROR"], ["M-APP-ERROR"]);
+        let app_error = GuidelineId::parse("M-APP-ERROR").expect("valid guideline id");
+        assert!(ascii.exact_ids.contains(&app_error));
+
+        let trimmed = Query::from_words(["(M-APP-ERROR),"], ["(M-APP-ERROR),"]);
+        assert!(trimmed.exact_ids.contains(&app_error));
+
+        let prefixed = Query::from_words(["\u{e9}M-APP-ERROR"], ["\u{e9}M-APP-ERROR"]);
+        assert!(prefixed.exact_ids.is_empty());
+
+        let suffixed = Query::from_words(["M-APP-ERROR\u{e9}"], ["M-APP-ERROR\u{e9}"]);
+        assert!(suffixed.exact_ids.is_empty());
     }
 }

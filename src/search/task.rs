@@ -1,19 +1,72 @@
 //! Task Match policy over free-form task text.
 //!
-//! Keeps task stop words, phrase expansion, score floors, and the two-pass
-//! exact-id plus leftover search beside [`SearchIndex`], returning matched
-//! guidelines with Match Provenance.
+//! Owns the task vocabulary, word-boundary trimming, phrase expansion, score
+//! floors, and the two-pass exact-id plus leftover search over [`SearchIndex`],
+//! returning matched guidelines with Match Provenance.
 
 use std::collections::HashSet;
 
-use super::{
-    Query, SearchIndex, TASK_LEFTOVER_SCORE_RATIO, TASK_MIN_SCORE, TASK_SCORE_RATIO, TaskMatch,
-    trim_id_punctuation, with_index,
-};
-use crate::corpus::{Corpus, GuidelineId};
+use super::{Query, RankedMatch, SearchIndex, index_for, raw_tokens, stem};
+use crate::corpus::{Corpus, Guideline, GuidelineId};
 
 /// Maximum number of hits that each task search routes to guidelines.
 const TASK_HITS: usize = 5;
+
+/// Minimum score fraction of the top task hit required to keep a hit.
+///
+/// Guideline ids that the task names are exempt from the floor but still count
+/// as the top hit, so naming an id does not lower the floor for the other hits.
+///
+/// Chosen from the ten-task check: `0.4` keeps related multi-hit groups such
+/// as `M-LOG-OVERHEAD` (0.49) and `M-LOG-NOT-PRINT` (0.42) for `"add logging
+/// to the http client"` and `M-PANIC-ON-BUG` (0.56) for `"managing errors in
+/// libraries"`, while dropping weak tail hits such as `M-OOBE` (0.32),
+/// `M-CARGO-WORKSPACE` (0.16), and `M-UNSOUND` (0.10).
+const TASK_SCORE_RATIO: f64 = 0.4;
+
+/// Minimum score fraction of the top hit required to keep a hit for the task
+/// words outside the guideline ids that the task names.
+///
+/// These words get their own search, so the high score of a named id does not
+/// set their floor. The ratio is stricter than [`TASK_SCORE_RATIO`]. For
+/// `"set target-cpu for release builds"`, the words `for release builds` score
+/// `M-BUILD-RESULT` at 46.69 and `M-SHRINK-TO-FIT` at 18.97, a fraction of
+/// 0.41, so `0.4` would select `M-SHRINK-TO-FIT`. `0.5` sets the floor at 23.34
+/// and drops it. For `"static-verification for unsafe code"`, `0.5` still
+/// keeps `M-UNSAFE`, the top hit, and `M-UNSAFE-IMPLIES-UB` at 0.98 of it.
+/// The cost is some secondary hits that `0.4` keeps: for
+/// `"M-STATIC-VERIFICATION add logging to the http client"`, `0.5` drops
+/// `M-LOG-OVERHEAD` (0.49) and `M-LOG-NOT-PRINT` (0.42).
+const TASK_LEFTOVER_SCORE_RATIO: f64 = 0.5;
+
+/// Minimum absolute search score required to keep a task hit.
+///
+/// In this 90-guideline corpus a single body match scores at most about 4.1
+/// (`BODY_WEIGHT * idf(df=1)`), and repeated body hits on rare terms (`miri`,
+/// `ohno`, `tracing`, `mock`, `clippy`) score 6.08 to 6.59. A single `<why>`
+/// match clears `6.0` only for a word in at most 11 guidelines, and a single
+/// title match only for a word in at most 42. Setting the floor at `6.0` drops
+/// body-only noise such as `"add a CLI flag"` (`M-TEST-UTIL` at 4.94,
+/// `M-LOG-NOT-PRINT` at 4.11) while keeping those rare-term matches.
+const TASK_MIN_SCORE: f64 = 6.0;
+
+/// One guideline selected from free-form task text with its Match Provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskMatch<'a> {
+    /// Matched guideline from the searched corpus.
+    pub(crate) guideline: &'a Guideline,
+    /// Explanation of why the guideline was selected.
+    pub(crate) provenance: MatchProvenance,
+}
+
+/// Explanation of why a Task Match was selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MatchProvenance {
+    /// Whether the task named the guideline id directly.
+    pub(crate) exact_id: bool,
+    /// Query words that matched the guideline, in first-seen lowercase form.
+    pub(crate) words: Vec<String>,
+}
 
 /// Generic task verbs and filler ignored only when routing task text.
 ///
@@ -309,45 +362,44 @@ pub(crate) fn task_matches<'a>(corpus: &'a Corpus, task: &str) -> Vec<TaskMatch<
         base_words.iter().map(String::as_str),
         words.iter().map(String::as_str),
     );
-    with_index(corpus, |index| {
-        let mut matches = Vec::new();
-        add_task_pass(
-            index,
-            corpus,
-            &query,
-            &words,
-            TASK_SCORE_RATIO,
-            Some(&query.exact_ids),
-            &mut matches,
-        );
-        let Some(leftover) = leftover_words(corpus, &words, &query.exact_ids) else {
-            return matches;
-        };
-        let leftover_query = Query::from_words(
-            std::iter::empty::<&str>(),
-            leftover.iter().map(String::as_str),
-        );
-        let mut leftover_matches = Vec::new();
-        add_task_pass(
-            index,
-            corpus,
-            &leftover_query,
-            &leftover,
-            TASK_LEFTOVER_SCORE_RATIO,
-            None,
-            &mut leftover_matches,
-        );
-        let mut selected: HashSet<GuidelineId> = matches
-            .iter()
-            .map(|matched| matched.guideline.id.clone())
-            .collect();
-        for matched in leftover_matches {
-            if selected.insert(matched.guideline.id.clone()) {
-                matches.push(matched);
-            }
+    let index = index_for(corpus);
+    let mut matches = Vec::new();
+    add_task_pass(
+        index.as_ref(),
+        corpus,
+        &query,
+        &words,
+        TASK_SCORE_RATIO,
+        Some(query.exact_ids()),
+        &mut matches,
+    );
+    let Some(leftover) = leftover_words(corpus, &words, query.exact_ids()) else {
+        return matches;
+    };
+    let leftover_query = Query::from_words(
+        std::iter::empty::<&str>(),
+        leftover.iter().map(String::as_str),
+    );
+    let mut leftover_matches = Vec::new();
+    add_task_pass(
+        index.as_ref(),
+        corpus,
+        &leftover_query,
+        &leftover,
+        TASK_LEFTOVER_SCORE_RATIO,
+        None,
+        &mut leftover_matches,
+    );
+    let mut selected: HashSet<GuidelineId> = matches
+        .iter()
+        .map(|matched| matched.guideline.id.clone())
+        .collect();
+    for matched in leftover_matches {
+        if selected.insert(matched.guideline.id.clone()) {
+            matches.push(matched);
         }
-        matches
-    })
+    }
+    matches
 }
 
 /// Append matches that clear the score floor for one structured task query.
@@ -366,21 +418,55 @@ fn add_task_pass<'a>(
     matches: &mut Vec<TaskMatch<'a>>,
 ) {
     let ranked = index.rank(corpus, query, None, TASK_HITS);
-    let top_score = ranked.iter().map(|hit| hit.score).reduce(f64::max);
+    let top_score = ranked.iter().map(RankedMatch::score).reduce(f64::max);
     let floor = top_score.map_or(TASK_MIN_SCORE, |top| TASK_MIN_SCORE.max(top * ratio));
     for hit in ranked {
-        let is_exempt = exempt.is_some_and(|ids| ids.contains(&hit.guideline.id));
-        if !is_exempt && hit.score < floor {
+        let is_exempt = exempt.is_some_and(|ids| ids.contains(&hit.guideline().id));
+        if !is_exempt && hit.score() < floor {
             continue;
         }
-        let Some(provenance) = index.provenance(&hit, query, words) else {
+        let Some(provenance) = provenance(index, &hit, query, words) else {
             continue;
         };
         matches.push(TaskMatch {
-            guideline: hit.guideline,
+            guideline: hit.guideline(),
             provenance,
         });
     }
+}
+
+/// Return the Match Provenance for one ranked hit of `query`.
+fn provenance(
+    index: &SearchIndex,
+    ranked: &RankedMatch<'_>,
+    query: &Query,
+    words: &[String],
+) -> Option<MatchProvenance> {
+    let guideline_id = &ranked.guideline().id;
+    let exact_id = query.exact_ids().contains(guideline_id);
+    let mut matched: Vec<String> = Vec::new();
+    for raw in words {
+        let id_word = trim_word_boundary(raw);
+        if exact_id
+            && query.is_exact_id_candidate(id_word)
+            && GuidelineId::parse(id_word).as_ref() == Some(guideline_id)
+        {
+            let lower = id_word.to_lowercase();
+            if !matched.contains(&lower) {
+                matched.push(lower);
+            }
+            continue;
+        }
+        for token in raw_tokens(raw) {
+            if index.ranked_contains(ranked, &stem(&token)) && !matched.contains(&token) {
+                matched.push(token);
+            }
+        }
+    }
+    (!matched.is_empty()).then_some(MatchProvenance {
+        exact_id,
+        words: matched,
+    })
 }
 
 /// Return the task words that do not name a guideline in `named`.
@@ -390,9 +476,9 @@ fn add_task_pass<'a>(
 /// [`Corpus::guideline`] resolves it, so `thread-safe` stays in the result even
 /// when `named` holds `M-THREAD-SAFE`, an id that the corpus lacks. A bare
 /// word that resolves to a named id also leaves the result, so
-/// `"M-UNSAFE unsafe performance"` searches only `performance`. Words are
-/// trimmed as exact id matching trims them, so both see the same word
-/// boundaries.
+/// `"M-UNSAFE unsafe performance"` searches only `performance`. Words use
+/// [`trim_word_boundary`], the same rule as exact id matching, so both see the
+/// same word boundaries.
 fn leftover_words(
     corpus: &Corpus,
     words: &[String],
@@ -402,7 +488,7 @@ fn leftover_words(
         .iter()
         .filter(|word| {
             corpus
-                .guideline(trim_id_punctuation(word))
+                .guideline(trim_word_boundary(word))
                 .is_none_or(|guideline| !named.contains(&guideline.id))
         })
         .cloned()
@@ -410,8 +496,14 @@ fn leftover_words(
     (!leftover.is_empty() && leftover.len() < words.len()).then_some(leftover)
 }
 
-/// Trim characters other than alphanumerics and `-` from both ends of `raw`.
-fn trim_task_word(raw: &str) -> &str {
+/// Trim characters other than Unicode alphanumerics and `-` from both ends of
+/// `raw`.
+///
+/// Keeps Unicode alphanumeric characters (`char::is_alphanumeric`) and `-` at
+/// both ends and trims everything else, including ASCII punctuation,
+/// underscores, and whitespace. Task filtering, exact id candidates, Match
+/// Provenance, and leftover words all use this single word-boundary rule.
+pub(super) fn trim_word_boundary(raw: &str) -> &str {
     raw.trim_matches(|ch: char| !(ch.is_alphanumeric() || ch == '-'))
 }
 
@@ -427,7 +519,7 @@ fn trim_task_word(raw: &str) -> &str {
 fn filter_task_text(corpus: &Corpus, task: &str) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
     for raw in task.split_whitespace() {
-        let word = trim_task_word(raw);
+        let word = trim_word_boundary(raw);
         if word.is_empty() {
             continue;
         }
@@ -533,6 +625,7 @@ fn stays_in_clause(chars: &[char], index: usize) -> bool {
 mod tests {
     use super::{
         TASK_PHRASES, append_phrase_terms, filter_task_text, leftover_words, task_matches,
+        trim_word_boundary,
     };
     use crate::corpus::corpus;
     use crate::search::{SearchOptions, search};
@@ -626,6 +719,24 @@ mod tests {
     }
 
     #[test]
+    fn trim_word_boundary_keeps_unicode_alphanumerics_and_hyphens() {
+        assert_eq!(trim_word_boundary("(M-UNSAFE,;"), "M-UNSAFE");
+        assert_eq!(trim_word_boundary("__M-UNSAFE__"), "M-UNSAFE");
+        assert_eq!(trim_word_boundary("-M-UNSAFE-"), "-M-UNSAFE-");
+        assert_eq!(
+            trim_word_boundary("\u{e9}M-STATIC-VERIFICATION"),
+            "\u{e9}M-STATIC-VERIFICATION"
+        );
+        assert_eq!(trim_word_boundary("M-UNSAFE\u{e9}"), "M-UNSAFE\u{e9}");
+        assert_eq!(
+            trim_word_boundary("\u{661}M-UNSAFE\u{661}"),
+            "\u{661}M-UNSAFE\u{661}"
+        );
+        assert_eq!(trim_word_boundary("\u{2014}M-UNSAFE\u{2013}"), "M-UNSAFE");
+        assert_eq!(trim_word_boundary("!@#"), "");
+    }
+
+    #[test]
     fn task_filter_drops_stop_words_and_keeps_guideline_ids() {
         assert_eq!(
             filter_task_text(
@@ -634,6 +745,29 @@ mod tests {
             ),
             ["M-UNSAFE,", "error", "tasks"]
         );
+    }
+
+    #[test]
+    fn task_unicode_letter_keeps_a_word_from_naming_an_exact_id() {
+        assert_eq!(
+            filter_task_text(corpus(), "\u{e9}M-STATIC-VERIFICATION"),
+            ["\u{e9}M-STATIC-VERIFICATION"]
+        );
+        let static_verification = task_matches(corpus(), "\u{e9}M-STATIC-VERIFICATION");
+        let matched = static_verification
+            .iter()
+            .find(|matched| matched.guideline.id.as_str() == "M-STATIC-VERIFICATION")
+            .expect("M-STATIC-VERIFICATION matches its tokens");
+        assert!(!matched.provenance.exact_id);
+        assert_eq!(matched.provenance.words, ["static", "verification"]);
+
+        let unsafe_matches = task_matches(corpus(), "\u{e9}M-UNSAFE");
+        let unsafe_match = unsafe_matches
+            .iter()
+            .find(|matched| matched.guideline.id.as_str() == "M-UNSAFE")
+            .expect("M-UNSAFE matches the unsafe token");
+        assert!(!unsafe_match.provenance.exact_id);
+        assert_eq!(unsafe_match.provenance.words, ["unsafe"]);
     }
 
     #[test]
@@ -685,6 +819,39 @@ mod tests {
     }
 
     #[test]
+    fn task_matches_drop_weak_leftover_words_below_the_second_floor() {
+        let matches = task_matches(corpus(), "set target-cpu for release builds");
+        let ids: Vec<&str> = matches
+            .iter()
+            .map(|matched| matched.guideline.id.as_str())
+            .collect();
+        assert!(ids.contains(&"M-TARGET-CPU"), "matches: {ids:?}");
+        for weak in ["M-SHRINK-TO-FIT", "M-LATEST-EDITION"] {
+            assert!(!ids.contains(&weak), "matches: {ids:?}");
+        }
+    }
+
+    #[test]
+    fn task_matches_keep_one_floor_for_a_hyphenated_word_that_names_no_id() {
+        let matches = task_matches(corpus(), "proc-macro errors");
+        let mut ids: Vec<&str> = matches
+            .iter()
+            .map(|matched| matched.guideline.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [
+                "M-EXAMPLE-OVER-PROC",
+                "M-MACRO-MAIN-CRATE",
+                "M-MACRO-VERSION-PIN",
+                "M-PROC-IMPL",
+                "M-PROC-IMPLIED-ITEMS",
+            ]
+        );
+    }
+
+    #[test]
     fn leftover_words_exclude_named_ids_and_single_leftovers_stay_unpinned() {
         let matches = task_matches(corpus(), "M-LINT-OVERRIDE-EXPECT msrv");
         let msrv = matches
@@ -709,6 +876,8 @@ mod tests {
 
     #[test]
     fn task_matches_expand_phrase_terms_for_scoring_and_provenance() {
+        // M-LINT-OVERRIDE-EXPECT scores 177.0, so the first floor of 70.8
+        // drops M-TYPES-SEND at 59.35. Only the leftover search selects it.
         let matches = task_matches(
             corpus(),
             "follow M-LINT-OVERRIDE-EXPECT and keep it thread safe",

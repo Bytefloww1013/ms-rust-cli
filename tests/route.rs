@@ -1616,20 +1616,33 @@ fn task_naming_an_id_also_selects_hits_for_its_other_words() {
 }
 
 #[test]
-fn task_id_after_a_non_ascii_letter_still_routes_the_other_words() {
+fn task_unicode_letter_prefix_is_not_an_exact_id() {
+    let doc = json_doc(&run(&["route", "--task", "\u{e9}M-UNSAFE", "--json"]));
+    let entries = selected(&doc);
+    assert!(
+        ids(entries).contains(&"M-UNSAFE"),
+        "selected: {:?}",
+        ids(entries)
+    );
+    assert_eq!(
+        reasons(find_entry(entries, "M-UNSAFE")),
+        ["task text matches: unsafe"]
+    );
+}
+
+#[test]
+fn task_unicode_punctuation_around_a_named_id_still_matches_exactly() {
     let doc = json_doc(&run(&[
         "route",
         "--task",
-        "\u{e9}M-STATIC-VERIFICATION for unsafe code",
+        "\u{2014}M-UNSAFE\u{2014}",
         "--json",
     ]));
-    let selected_ids = ids(selected(&doc));
-    for expected in ["M-STATIC-VERIFICATION", "M-UNSAFE"] {
-        assert!(
-            selected_ids.contains(&expected),
-            "selected: {selected_ids:?}"
-        );
-    }
+    let entries = selected(&doc);
+    assert_eq!(
+        reasons(find_entry(entries, "M-UNSAFE")),
+        ["task text matches: m-unsafe"]
+    );
 }
 
 #[test]

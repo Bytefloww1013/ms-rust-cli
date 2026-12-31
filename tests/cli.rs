@@ -392,8 +392,16 @@ fn empty_sections_keep_stdout_empty_and_note_stderr() {
     for (args, note) in [
         (&["show", "safety"][..], "no guidelines in topic safety\n"),
         (
+            &["show", "safety", "library-guidelines"][..],
+            "no guidelines in topics safety, library-guidelines\n",
+        ),
+        (
             &["list", "--topic", "library"][..],
             "no guidelines in topic library\n",
+        ),
+        (
+            &["list", "--topic", "library-guidelines"][..],
+            "no guidelines in topic library-guidelines\n",
         ),
         (
             &["list", "--topic", "safety"][..],
@@ -408,7 +416,9 @@ fn empty_sections_keep_stdout_empty_and_note_stderr() {
 
     for args in [
         &["show", "safety", "--json"][..],
+        &["show", "safety", "library-guidelines", "--json"][..],
         &["list", "--topic", "library", "--json"][..],
+        &["list", "--topic", "library-guidelines", "--json"][..],
     ] {
         let output = run(args);
         assert_eq!(output.exit_code, 0, "args: {args:?}");

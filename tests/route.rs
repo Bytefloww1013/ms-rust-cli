@@ -2225,12 +2225,12 @@ fn repo_walk_caps_rs_files_at_2000_and_warns_on_stderr() {
     dir.write("src/z_extra.rs", "unsafe { }\n");
     let capped = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
     assert_eq!(capped.exit_code, 0);
-    assert!(
-        stderr(&capped).contains("2000"),
-        "expected cap warning, got: {}",
-        stderr(&capped)
+    assert_eq!(
+        stderr(&capped),
+        "msrust route: stopped scanning .rs files after 2000 files\n"
     );
     let doc: Value = serde_json::from_str(&stdout(&capped)).expect("valid JSON");
+    assert_baseline(&doc);
     assert_empty(selected(&doc));
     assert_empty(topics(&doc));
 }

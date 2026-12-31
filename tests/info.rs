@@ -67,8 +67,12 @@ fn info_license_and_json_are_mutually_exclusive() {
     let output = run(&["info", "--license", "--json"]);
     assert_eq!(output.exit_code, 2);
     assert_eq!(stdout(&output), "");
-    let error = stderr(&output);
-    assert!(error.contains("cannot be used with"), "stderr: {error}");
+    assert_eq!(
+        stderr(&output),
+        "error: the argument '--license' cannot be used with '--json'\n\n\
+         Usage: msrust info --license\n\n\
+         For more information, try '--help'.\n"
+    );
 }
 
 #[test]
@@ -76,8 +80,12 @@ fn json_before_info_license_is_a_usage_error() {
     let output = run(&["--json", "info", "--license"]);
     assert_eq!(output.exit_code, 2);
     assert_eq!(stdout(&output), "");
-    let error = stderr(&output);
-    assert!(error.contains("cannot be used with"), "stderr: {error}");
+    assert_eq!(
+        stderr(&output),
+        "error: the argument '--license' cannot be used with '--json'\n\n\
+         Usage: msrust info [OPTIONS]\n\n\
+         For more information, try '--help'.\n"
+    );
 }
 
 #[test]

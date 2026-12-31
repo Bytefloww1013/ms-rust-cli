@@ -1,8 +1,9 @@
 //! Command-line definitions for `msrust`.
 
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use clap::{ArgGroup, Args, ColorChoice, Parser, Subcommand};
+use clap::{ArgGroup, Args, ColorChoice, CommandFactory, Parser, Subcommand};
 
 /// Query Microsoft's Pragmatic Rust Guidelines from the command line.
 #[derive(Debug, Parser)]
@@ -131,4 +132,73 @@ pub struct RouteArgs {
     /// Expand matched sections into individual guideline entries.
     #[arg(long)]
     pub expand: bool,
+}
+
+/// Parse `msrust` arguments excluding the program name.
+///
+/// # Errors
+///
+/// Returns a clap error for usage errors, including `--json` combined with
+/// `info --license`.
+pub fn parse<I, S>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let invocation = std::iter::once(OsString::from("msrust"))
+        .chain(args.into_iter().map(|arg| arg.as_ref().to_owned()));
+    let cli = Cli::try_parse_from(invocation)?;
+    if cli.json && matches!(&cli.command, Command::Info(args) if args.license) {
+        return Err(info_license_conflict());
+    }
+    Ok(cli)
+}
+
+fn info_license_conflict() -> clap::Error {
+    let mut root = Cli::command();
+    root.build();
+    root.find_subcommand_mut("info")
+        .expect("info subcommand is defined in Cli")
+        .error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "the argument '--license' cannot be used with '--json'",
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::error::ErrorKind;
+
+    use super::parse;
+
+    #[test]
+    fn parse_rejects_license_with_json_in_both_orders() {
+        let after_info = parse(["info", "--license", "--json"]).expect_err("conflict is rejected");
+        assert_eq!(after_info.kind(), ErrorKind::ArgumentConflict);
+        assert_eq!(after_info.exit_code(), 2);
+        assert!(after_info.use_stderr());
+        assert_eq!(
+            after_info.render().to_string(),
+            "error: the argument '--license' cannot be used with '--json'\n\n\
+             Usage: msrust info --license\n\n\
+             For more information, try '--help'.\n"
+        );
+
+        let before_info = parse(["--json", "info", "--license"]).expect_err("conflict is rejected");
+        assert_eq!(before_info.kind(), ErrorKind::ArgumentConflict);
+        assert_eq!(before_info.exit_code(), 2);
+        assert!(before_info.use_stderr());
+        assert_eq!(
+            before_info.render().to_string(),
+            "error: the argument '--license' cannot be used with '--json'\n\n\
+             Usage: msrust info [OPTIONS]\n\n\
+             For more information, try '--help'.\n"
+        );
+    }
+
+    #[test]
+    fn parse_accepts_license_without_json() {
+        let cli = parse(["info", "--license"]).expect("license parses without json");
+        assert!(!cli.json);
+    }
 }

@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::corpus::Corpus;
 use crate::error::CliError;
-use crate::search::task_matches;
+use crate::search::{MatchProvenance, TaskMatch, task_matches};
 
 use signals::{RULES, SignalSet, Target};
 
@@ -129,14 +129,13 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
     let mut guideline_reasons: HashMap<String, Vec<String>> = HashMap::new();
     let mut topic_reasons: HashMap<String, Vec<String>> = HashMap::new();
     if let Some(task) = &request.task {
-        for task_match in task_matches(corpus, task) {
-            let words = task_match.provenance.words.join(" ");
-            let reason = format!("task text matches: {words}");
-            add_reason(
-                &mut guideline_reasons,
-                task_match.guideline.id.as_str(),
-                &reason,
-            );
+        for TaskMatch {
+            guideline,
+            provenance: MatchProvenance { words, .. },
+        } in task_matches(corpus, task)
+        {
+            let reason = format!("task text matches: {}", words.join(" "));
+            add_reason(&mut guideline_reasons, guideline.id.as_str(), &reason);
         }
     }
 

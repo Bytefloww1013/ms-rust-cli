@@ -1,5 +1,6 @@
 //! Evidence-based routing from task text, source files, and repositories.
 
+mod manifest;
 mod scan;
 mod signals;
 

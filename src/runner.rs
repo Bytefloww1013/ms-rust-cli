@@ -151,7 +151,7 @@ fn topics_output(corpus: &Corpus) -> Output {
         .sections()
         .iter()
         .map(|section| TopicEntry {
-            slug: section.slug(),
+            slug: section.slug().to_owned(),
             title: section.title.clone(),
             count: section.guidelines.len(),
         })
@@ -168,14 +168,14 @@ fn list_output(args: &ListArgs, corpus: &Corpus) -> Result<Output, CliError> {
         section
             .guidelines
             .iter()
-            .map(|guideline| list_entry(&slug, guideline))
+            .map(|guideline| list_entry(slug, guideline))
             .collect()
     } else {
         let mut entries = Vec::new();
         for section in corpus.sections() {
             let slug = section.slug();
             for guideline in &section.guidelines {
-                entries.push(list_entry(&slug, guideline));
+                entries.push(list_entry(slug, guideline));
             }
         }
         entries
@@ -197,11 +197,11 @@ fn show_output(args: &ShowArgs, corpus: &Corpus) -> Result<Output, CliError> {
     for target in &args.targets {
         if let Some(guideline) = corpus.guideline(target) {
             let section = corpus.section_slug(&guideline.section);
-            entries.push(show_entry(guideline, &section));
+            entries.push(show_entry(guideline, section));
         } else if let Some(section) = corpus.section_by_slug(target) {
             let slug = section.slug();
             for guideline in &section.guidelines {
-                entries.push(show_entry(guideline, &slug));
+                entries.push(show_entry(guideline, slug));
             }
         } else {
             return Err(not_found(corpus, target));
@@ -227,7 +227,7 @@ fn search_output(args: &SearchArgs, corpus: &Corpus) -> Result<Output, CliError>
             let section = corpus
                 .section_by_slug(topic)
                 .ok_or_else(|| topic_not_found(corpus, topic))?;
-            Some(section.slug())
+            Some(section.slug().to_owned())
         }
         None => None,
     };
@@ -251,7 +251,7 @@ fn search_entry(corpus: &Corpus, guideline: &Guideline, score: f64, full: bool) 
     SearchEntry {
         id: guideline.id.as_str().to_owned(),
         title: guideline.title.clone(),
-        section: corpus.section_slug(&guideline.section),
+        section: corpus.section_slug(&guideline.section).to_owned(),
         why: guideline.why.clone(),
         score,
         body: full.then(|| guideline.body.clone()),

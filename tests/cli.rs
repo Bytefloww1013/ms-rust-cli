@@ -240,7 +240,7 @@ fn list_unknown_id_as_topic_suggests_only_topic_slugs() {
     let topic_slugs: Vec<String> = ms_rust_cli::corpus::corpus()
         .sections()
         .iter()
-        .map(ms_rust_cli::corpus::Section::slug)
+        .map(|section| section.slug().to_owned())
         .collect();
     for suggestion in &suggested {
         assert!(

@@ -15,8 +15,6 @@ use crate::search::{MatchProvenance, TaskMatch, task_matches};
 
 use signals::{RULES, SignalSet, Target};
 
-pub(crate) use scan::MAX_RS_FILES;
-
 /// Inputs for one routing request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteRequest {
@@ -95,10 +93,31 @@ pub struct RouteResult {
     pub baseline: Vec<RouteBaseline>,
     /// Whether the repository scan hit the `.rs` file limit.
     #[serde(skip)]
-    pub truncated_rs_files: bool,
+    truncated_rs_files: bool,
     /// One-line warnings for unreadable, non-UTF-8, or unparseable inputs.
     #[serde(skip)]
-    pub warnings: Vec<String>,
+    warnings: Vec<String>,
+    /// Whether the request supplied only task text.
+    #[serde(skip)]
+    task_only: bool,
+}
+
+impl RouteResult {
+    /// One-line diagnostics for stderr without the `msrust route: ` prefix.
+    #[must_use]
+    pub fn diagnostics(&self) -> Vec<String> {
+        let mut diagnostics = self.warnings.clone();
+        if self.truncated_rs_files {
+            diagnostics.push(format!(
+                "stopped scanning .rs files after {} files",
+                scan::MAX_RS_FILES
+            ));
+        }
+        if self.task_only && self.selected.is_empty() && self.topics.is_empty() {
+            diagnostics.push("no guidelines match the task".to_owned());
+        }
+        diagnostics
+    }
 }
 
 /// Route a task, files, and a repository to ordered guidelines and topics.
@@ -150,12 +169,14 @@ pub fn route(corpus: &Corpus, request: &RouteRequest) -> Result<RouteResult, Cli
     );
     let (selected, baseline) = build_entries(corpus, &guideline_reasons);
     let topics = build_topics(corpus, &topic_reasons);
+    let task_only = request.task.is_some() && request.files.is_empty() && request.repo.is_none();
     Ok(RouteResult {
         selected,
         topics,
         baseline,
         truncated_rs_files: scanned.truncated_rs_files,
         warnings: scanned.warnings,
+        task_only,
     })
 }
 
@@ -284,4 +305,114 @@ fn build_entries(
         }
     }
     (selected, baseline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RouteBaseline, RouteEntry, RouteRequest, RouteResult, RouteTopic, route, scan};
+    use crate::corpus::corpus;
+
+    fn empty_result(
+        warnings: Vec<String>,
+        truncated_rs_files: bool,
+        task_only: bool,
+    ) -> RouteResult {
+        RouteResult {
+            selected: Vec::new(),
+            topics: Vec::new(),
+            baseline: Vec::new(),
+            truncated_rs_files,
+            warnings,
+            task_only,
+        }
+    }
+
+    #[test]
+    fn diagnostics_include_warnings_cap_note_and_task_only_note_in_order() {
+        let result = empty_result(vec!["w1".to_owned(), "w2".to_owned()], true, true);
+        assert_eq!(
+            result.diagnostics(),
+            vec![
+                "w1".to_owned(),
+                "w2".to_owned(),
+                format!(
+                    "stopped scanning .rs files after {} files",
+                    scan::MAX_RS_FILES
+                ),
+                "no guidelines match the task".to_owned(),
+            ]
+        );
+        assert_eq!(
+            empty_result(Vec::new(), false, false).diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn diagnostics_omit_task_note_when_selected_or_topics_present() {
+        let mut with_selected = empty_result(Vec::new(), false, true);
+        with_selected.selected.push(RouteEntry {
+            id: "M-UNSAFE".to_owned(),
+            title: "Unsafe".to_owned(),
+            why: "Why".to_owned(),
+            section: "universal-guidelines".to_owned(),
+            reasons: Vec::new(),
+        });
+        assert_eq!(with_selected.diagnostics(), Vec::<String>::new());
+
+        let mut with_topics = empty_result(Vec::new(), false, true);
+        with_topics.topics.push(RouteTopic {
+            slug: "unsafe".to_owned(),
+            title: "Unsafe".to_owned(),
+            count: 1,
+            reasons: Vec::new(),
+        });
+        assert_eq!(with_topics.diagnostics(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn route_sets_task_only_for_task_no_match_only() {
+        let no_match = route(
+            corpus(),
+            &RouteRequest::new(Some("add a CLI flag".to_owned()), Vec::new(), None),
+        )
+        .expect("task routing succeeds");
+        assert_eq!(
+            no_match.diagnostics(),
+            vec!["no guidelines match the task".to_owned()]
+        );
+
+        let matched = route(
+            corpus(),
+            &RouteRequest::new(Some("unsafe".to_owned()), Vec::new(), None),
+        )
+        .expect("task routing succeeds");
+        assert_eq!(matched.diagnostics(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn route_result_json_omits_diagnostics_and_keeps_shape() {
+        let result = RouteResult {
+            selected: Vec::new(),
+            topics: Vec::new(),
+            baseline: vec![RouteBaseline {
+                id: "M-DOCUMENTED-MAGIC".to_owned(),
+                title: "Documented magic".to_owned(),
+                why: "Why".to_owned(),
+                section: "universal-guidelines".to_owned(),
+            }],
+            truncated_rs_files: true,
+            warnings: vec!["warn".to_owned()],
+            task_only: true,
+        };
+        let value = serde_json::to_value(&result).expect("route result serializes");
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("route result is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["baseline", "selected", "topics"]);
+    }
 }

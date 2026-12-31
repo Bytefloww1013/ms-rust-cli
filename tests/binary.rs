@@ -67,11 +67,11 @@ fn binary_help_and_usage_errors_come_from_clap() {
     let conflict = binary(&["--json", "info", "--license"]);
     assert_eq!(conflict.status.code(), Some(2));
     assert_eq!(stdout(&conflict), "");
-    let error = stderr(&conflict);
-    assert!(error.contains("cannot be used with"), "stderr: {error}");
-    assert!(
-        error.contains("Usage: msrust info [OPTIONS]\n"),
-        "stderr: {error}"
+    assert_eq!(
+        stderr(&conflict),
+        "error: the argument '--license' cannot be used with '--json'\n\n\
+         Usage: msrust info [OPTIONS]\n\n\
+         For more information, try '--help'.\n"
     );
 }
 

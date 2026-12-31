@@ -1,13 +1,11 @@
-//! Manifest interpretation and Repository Scan across explicit files and repositories.
+//! Repository Scan across explicit files and a repository directory.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use glob::{MatchOptions, Pattern};
-use toml::{Table, Value};
-
+use super::manifest::{Manifest, WorkspaceScope, normalize_path};
 use super::signals::{self, Signal, SignalSet};
 use crate::error::CliError;
 
@@ -84,8 +82,8 @@ struct ScanState {
     truncated: bool,
     /// One-line warnings for entries skipped during the walk.
     warnings: Vec<String>,
-    /// Explicit `--file` paths already read, mapped to their parsed manifest table.
-    explicit: HashMap<PathBuf, Option<Table>>,
+    /// Explicit `--file` paths already read, mapped to their parsed Manifest.
+    explicit: HashMap<PathBuf, Option<Manifest>>,
 }
 
 /// How scanning interprets a file path.
@@ -129,24 +127,23 @@ fn read_file(path: &Path) -> Result<String, CliError> {
 
 /// Add manifest signals for `text`, warning once when its TOML does not parse.
 ///
-/// Returns the parsed TOML table when parsing succeeds so an explicit root
-/// manifest can still supply the repository scope without reading it twice.
+/// Returns the parsed Manifest when parsing succeeds so an explicit root
+/// manifest can still supply the Workspace Scope without being parsed again.
 fn collect_manifest_signals(
     path: &Path,
     text: &str,
     signals: &mut SignalSet,
     warnings: &mut Vec<String>,
-) -> Option<Table> {
-    match parse_manifest(text) {
-        Ok(parsed) => {
+) -> Option<Manifest> {
+    match Manifest::parse(text) {
+        Ok(manifest) => {
             let resolved = fs::canonicalize(path).ok();
             let dir = resolved
                 .as_deref()
                 .and_then(Path::parent)
                 .or_else(|| path.parent());
-            signals.merge(package_target_signals(&parsed.manifest, dir));
-            signals.merge(parsed.manifest.signals);
-            Some(parsed.table)
+            signals.merge(manifest.signals(dir));
+            Some(manifest)
         }
         Err(error) => {
             warnings.push(manifest_parse_warning(path, &error));
@@ -314,7 +311,21 @@ struct RootManifest {
     /// Path of the root manifest as the walk reaches it.
     path: PathBuf,
     /// Packages the root manifest includes.
-    scope: RepoScope,
+    scope: WorkspaceScope,
+}
+
+/// Return `true` when `root` holds a root `Cargo.toml` entry.
+///
+/// A root manifest is present when `metadata` reports a regular file. When
+/// `metadata` fails, any `symlink_metadata` entry still counts as present so
+/// a broken symlink reaches the read path and fails there instead of looking
+/// absent. A directory named `Cargo.toml` is not a manifest.
+fn root_manifest_present(root: &Path) -> bool {
+    let path = root.join("Cargo.toml");
+    match fs::metadata(&path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(_) => fs::symlink_metadata(&path).is_ok(),
+    }
 }
 
 /// Read the root manifest and record the packages it includes.
@@ -325,29 +336,22 @@ struct RootManifest {
 /// manifest that cannot be read.
 fn scan_root_manifest(root: &Path, state: &mut ScanState) -> Option<RootManifest> {
     let path = root.join("Cargo.toml");
-    let present = match fs::metadata(&path) {
-        Ok(metadata) => metadata.is_file(),
-        Err(_) => fs::symlink_metadata(&path).is_ok(),
-    };
-    if !present {
+    if !root_manifest_present(root) {
         return None;
     }
     let real_root = fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
     if let Some(explicit_manifest) = state.explicit.get(&path_key(&path)) {
         let scope = match explicit_manifest {
-            Some(table) => RepoScope::from_table(table, root, real_root, &mut state.warnings),
-            None => RepoScope::empty(root, real_root),
+            Some(manifest) => manifest.workspace_scope(root, real_root, &mut state.warnings),
+            None => WorkspaceScope::empty(root, real_root),
         };
         return Some(RootManifest { path, scope });
     }
     let scope = match root_manifest_text(&path, &mut state.warnings) {
-        Some(text) => match parse_manifest(&text) {
-            Ok(ParsedManifest { table, manifest }) => {
-                state
-                    .signals
-                    .merge(package_target_signals(&manifest, Some(root)));
-                state.signals.merge(manifest.signals);
-                RepoScope::from_table(&table, root, real_root, &mut state.warnings)
+        Some(text) => match Manifest::parse(&text) {
+            Ok(manifest) => {
+                state.signals.merge(manifest.signals(Some(root)));
+                manifest.workspace_scope(root, real_root, &mut state.warnings)
             }
             Err(error) => {
                 state.warnings.push(root_manifest_warning(
@@ -355,10 +359,10 @@ fn scan_root_manifest(root: &Path, state: &mut ScanState) -> Option<RootManifest
                     &path,
                     &error.message().replace('\n', " "),
                 ));
-                RepoScope::empty(root, real_root)
+                WorkspaceScope::empty(root, real_root)
             }
         },
-        None => RepoScope::empty(root, real_root),
+        None => WorkspaceScope::empty(root, real_root),
     };
     Some(RootManifest { path, scope })
 }
@@ -398,288 +402,10 @@ fn package_included(manifest: Option<&RootManifest>, dir: &Path) -> Option<bool>
     has_file(&dir.join("Cargo.toml")).then(|| manifest.scope.includes(dir))
 }
 
-/// Glob options for `[workspace] members`, as Cargo expands them.
-///
-/// Cargo matches one directory level per pattern segment, so `*` and `?`
-/// never match a `/`. `walk_entries` still skips dot-directories, so it never
-/// scans a `.hidden` crate even though `require_literal_leading_dot: false`
-/// lets `*` match its name.
-const MEMBER_GLOB: MatchOptions = MatchOptions {
-    case_sensitive: true,
-    require_literal_separator: true,
-    require_literal_leading_dot: false,
-};
-
-/// Manifest tables whose entries are dependencies, in the package and in
-/// each `[target.<cfg>]` table.
-///
-/// The `_` spellings are the older names that Cargo still reads before the
-/// 2024 edition.
-const DEPENDENCY_TABLES: &[&str] = &[
-    "dependencies",
-    "dev-dependencies",
-    "dev_dependencies",
-    "build-dependencies",
-    "build_dependencies",
-];
-
-/// Packages that the root manifest includes in the repository.
-struct RepoScope {
-    /// Repository root as the walk reaches it.
-    walk_root: PathBuf,
-    /// `walk_root` with symlinks resolved; manifest paths resolve against it.
-    root: PathBuf,
-    /// `[workspace] members` globs, relative to `root`.
-    members: Vec<Pattern>,
-    /// `[workspace] members` entries as directories; a package inside one is
-    /// not excluded, as in Cargo.
-    member_dirs: Vec<PathBuf>,
-    /// `[workspace] exclude` directories; every package inside one is excluded.
-    exclude: Vec<PathBuf>,
-    /// Directories named by path dependencies, which are always included.
-    dependencies: Vec<PathBuf>,
-}
-
-impl RepoScope {
-    /// Build a scope that includes no nested package.
-    fn empty(walk_root: &Path, root: PathBuf) -> Self {
-        Self {
-            walk_root: walk_root.to_path_buf(),
-            root,
-            members: Vec::new(),
-            member_dirs: Vec::new(),
-            exclude: Vec::new(),
-            dependencies: Vec::new(),
-        }
-    }
-
-    /// Read the scope from root manifest `table`.
-    ///
-    /// Reads `[workspace] members` and `exclude`, and the `path` of every
-    /// dependency in the dependency tables, `[target.<cfg>]` tables and
-    /// `[workspace.dependencies]`. A member glob that does not parse adds a
-    /// warning.
-    fn from_table(
-        manifest: &Table,
-        walk_root: &Path,
-        root: PathBuf,
-        warnings: &mut Vec<String>,
-    ) -> Self {
-        let mut scope = Self::empty(walk_root, root);
-        let workspace = manifest.get("workspace").and_then(Value::as_table);
-        for member in workspace_strings(workspace, "members") {
-            let dir = scope.resolve(member);
-            if let Ok(relative) = dir.strip_prefix(&scope.root) {
-                match Pattern::new(&relative.to_string_lossy()) {
-                    Ok(pattern) => {
-                        scope.members.push(pattern);
-                        scope.member_dirs.push(dir);
-                    }
-                    Err(error) => warnings.push(format!(
-                        "skipped workspace member {member:?} in {}: {error}",
-                        walk_root.join("Cargo.toml").display()
-                    )),
-                }
-            }
-        }
-        for exclude in workspace_strings(workspace, "exclude") {
-            let dir = scope.resolve(exclude);
-            scope.exclude.push(dir);
-        }
-        for path in dependency_paths(manifest) {
-            let dir = scope.resolve(path);
-            scope.dependencies.push(dir);
-        }
-        scope
-    }
-
-    /// Resolve a manifest path against the root directory.
-    fn resolve(&self, path: &str) -> PathBuf {
-        normalize_path(&self.root.join(path))
-    }
-
-    /// Return `true` when the root manifest includes the package in `dir`.
-    ///
-    /// `dir` is a path the walk reached from `walk_root`. A path dependency
-    /// is always included. A workspace member must match a `members` glob and
-    /// sit outside every `exclude` directory, unless a `members` entry names
-    /// it or a directory above it.
-    fn includes(&self, dir: &Path) -> bool {
-        let Ok(relative) = dir.strip_prefix(&self.walk_root) else {
-            return false;
-        };
-        let dir = self.root.join(relative);
-        if self.dependencies.contains(&dir) {
-            return true;
-        }
-        let excluded = self.exclude.iter().any(|exclude| dir.starts_with(exclude))
-            && !self
-                .member_dirs
-                .iter()
-                .any(|member| dir.starts_with(member));
-        !excluded
-            && self
-                .members
-                .iter()
-                .any(|pattern| pattern.matches_path_with(relative, MEMBER_GLOB))
-    }
-}
-
-/// Return the strings in the `key` array of the `[workspace]` table.
-fn workspace_strings<'a>(workspace: Option<&'a Table>, key: &str) -> impl Iterator<Item = &'a str> {
-    workspace
-        .and_then(|workspace| workspace.get(key))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-}
-
-/// Return the `path` of every dependency that the manifest declares.
-fn dependency_paths(manifest: &Table) -> impl Iterator<Item = &str> {
-    let targets = manifest
-        .get("target")
-        .and_then(Value::as_table)
-        .into_iter()
-        .flat_map(Table::values)
-        .filter_map(Value::as_table);
-    let workspace = manifest
-        .get("workspace")
-        .and_then(|workspace| workspace.get("dependencies"))
-        .and_then(Value::as_table);
-    std::iter::once(manifest)
-        .chain(targets)
-        .flat_map(|table| {
-            DEPENDENCY_TABLES
-                .iter()
-                .filter_map(|key| table.get(*key).and_then(Value::as_table))
-        })
-        .chain(workspace)
-        .flat_map(Table::values)
-        .filter_map(|dependency| dependency.get("path").and_then(Value::as_str))
-}
-
-/// Remove `.` and `..` components from `path` without touching the file system.
-///
-/// A `..` removes the component before it. A `..` at the start of a relative
-/// path stays, and a `..` right after the root is dropped.
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => match normalized.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    normalized.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => normalized.push(component.as_os_str()),
-            },
-            _ => normalized.push(component.as_os_str()),
-        }
-    }
-    normalized
-}
-
-/// Facts read from one parsed `Cargo.toml` file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Manifest {
-    /// The manifest has a `[package]` table.
-    has_package: bool,
-    /// The manifest has a `[lib]` table.
-    has_lib_table: bool,
-    /// The manifest has a `[[bin]]` table.
-    has_bin_table: bool,
-    /// Signals declared directly in the manifest text.
-    signals: SignalSet,
-}
-
-/// One parsed `Cargo.toml`: its TOML table and the manifest facts read from it.
-#[derive(Debug)]
-struct ParsedManifest {
-    /// The manifest parsed as a TOML table.
-    table: Table,
-    /// Target tables and signals read from `table`.
-    manifest: Manifest,
-}
-
-/// Parse `Cargo.toml` text into its TOML table and manifest facts.
-///
-/// The `toml` crate parses the text, so dotted keys and inline tables count
-/// like table headers, and text inside a string never counts. Text that is
-/// not valid TOML returns the TOML error. Cargo refuses to build such a
-/// manifest, so its text says nothing reliable about the package.
-fn parse_manifest(text: &str) -> Result<ParsedManifest, toml::de::Error> {
-    let table = toml::from_str::<Table>(text)?;
-    let package = table.get("package").and_then(Value::as_table);
-    let lib = table.get("lib").and_then(Value::as_table);
-    let mut signals = SignalSet::default();
-    let package_name = package
-        .and_then(|package| package.get("name"))
-        .and_then(Value::as_str);
-    if package_name.is_some_and(|name| name.ends_with("-sys")) {
-        signals.insert(Signal::SysCrate);
-    }
-    // `proc_macro` is the older spelling, which Cargo reads before the 2024
-    // edition. Cargo also accepts a `proc-macro` element in `crate-type` (or
-    // its underscore spelling) inside `[lib]`.
-    let proc_macro = lib
-        .and_then(|lib| lib.get("proc-macro").or_else(|| lib.get("proc_macro")))
-        .and_then(Value::as_bool)
-        == Some(true);
-    let proc_macro_crate_type = lib.is_some_and(|lib| {
-        ["crate-type", "crate_type"].into_iter().any(|key| {
-            lib.get(key)
-                .and_then(Value::as_array)
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("proc-macro")))
-        })
-    });
-    if proc_macro || proc_macro_crate_type {
-        signals.insert(Signal::ProcMacro);
-    }
-    if table.get("features").is_some_and(Value::is_table) {
-        signals.insert(Signal::Features);
-    }
-    if table.get("workspace").is_some_and(Value::is_table) {
-        signals.insert(Signal::Workspace);
-    }
-    let bins = table.get("bin").and_then(Value::as_array);
-    let manifest = Manifest {
-        has_package: package.is_some(),
-        has_lib_table: lib.is_some(),
-        has_bin_table: bins.is_some_and(|bins| bins.iter().any(Value::is_table)),
-        signals,
-    };
-    Ok(ParsedManifest { table, manifest })
-}
-
-/// Return layout signals for a package manifest in `dir`.
-fn package_target_signals(manifest: &Manifest, dir: Option<&Path>) -> SignalSet {
-    let mut signals = SignalSet::default();
-    let is_package = manifest.has_package || manifest.has_lib_table || manifest.has_bin_table;
-    if !is_package {
-        return signals;
-    }
-    let has_lib =
-        manifest.has_lib_table || dir.is_some_and(|dir| is_regular_file(&dir.join("src/lib.rs")));
-    if has_lib {
-        signals.insert(Signal::LibraryTarget);
-        return signals;
-    }
-    let has_bin =
-        manifest.has_bin_table || dir.is_some_and(|dir| is_regular_file(&dir.join("src/main.rs")));
-    if has_bin {
-        signals.insert(Signal::BinaryOnly);
-    }
-    signals
-}
-
-/// Return `true` when `path` is a regular file and not a symlink.
-fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
-}
-
 /// Return `true` when `path` is a file, following symlinks.
+///
+/// Package-boundary detection uses this policy so a symlinked nested
+/// `Cargo.toml` still marks its directory as a package.
 fn has_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
@@ -695,7 +421,8 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{MAX_FILE_BYTES, MAX_RS_FILES, ScanResult, scan};
+    use super::{MAX_FILE_BYTES, MAX_RS_FILES, ScanResult, has_file, root_manifest_present, scan};
+    use crate::route::manifest::{parse_count, reset_parse_count};
     use crate::route::signals::{Signal, SignalSet};
 
     /// Temporary directory tree removed when the test ends.
@@ -1686,5 +1413,176 @@ patched = { path = "patched" }
         let plain = dir.write("plain.rs", "pub fn ok() {}\n");
         let error = scan(&[], Some(&plain)).expect_err("plain file repo must fail");
         assert!(error.is_file());
+    }
+
+    #[test]
+    fn has_file_policy_follows_symlinks() {
+        let dir = TestDir::new("scan-has-file-policy");
+        let file = dir.write("Cargo.toml", "[package]\nname = \"x\"\n");
+        assert!(has_file(&file));
+        assert!(!has_file(dir.path()));
+        assert!(!has_file(&dir.path().join("missing.toml")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let link = dir.path().join("link.toml");
+            symlink(&file, &link).expect("creates manifest symlink");
+            assert!(has_file(&link));
+
+            let broken = dir.path().join("broken.toml");
+            symlink(dir.path().join("missing.toml"), &broken).expect("creates broken symlink");
+            assert!(!has_file(&broken));
+        }
+    }
+
+    #[test]
+    fn root_manifest_presence_policy_checks_entries_after_metadata_failures() {
+        let missing = TestDir::new("scan-root-present-missing");
+        assert!(!root_manifest_present(missing.path()));
+
+        let dir_collision = TestDir::new("scan-root-present-directory");
+        fs::create_dir_all(dir_collision.path().join("Cargo.toml")).expect("creates directory");
+        assert!(!root_manifest_present(dir_collision.path()));
+
+        let regular = TestDir::new("scan-root-present-regular");
+        regular.write("Cargo.toml", "[package]\nname = \"root\"\n");
+        assert!(root_manifest_present(regular.path()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let valid = TestDir::new("scan-root-present-valid-symlink");
+            let target = regular.path().join("Cargo.toml");
+            symlink(&target, valid.path().join("Cargo.toml")).expect("creates manifest symlink");
+            assert!(root_manifest_present(valid.path()));
+
+            let broken = TestDir::new("scan-root-present-broken-symlink");
+            symlink("missing.toml", broken.path().join("Cargo.toml"))
+                .expect("creates broken manifest symlink");
+            assert!(root_manifest_present(broken.path()));
+        }
+    }
+
+    #[test]
+    fn root_manifest_is_parsed_once_per_repo_scan() {
+        let dir = TestDir::new("scan-single-parse-repo");
+        dir.write(
+            "Cargo.toml",
+            "[package]\nname = \"root\"\n\n[workspace]\nmembers = []\n",
+        );
+        dir.write("src/lib.rs", "pub fn ok() {}\n");
+        write_crate(
+            &dir,
+            "vendor",
+            "pub fn excluded() { panic!(\"vendor\"); }\n",
+        );
+
+        reset_parse_count();
+        let repo_only = scan_repo(&dir);
+        assert_eq!(parse_count(), 1, "repo scan parses the root manifest once");
+        assert_signals(
+            repo_only.signals,
+            &[Signal::LibraryTarget, Signal::Workspace],
+        );
+        assert!(!repo_only.signals.contains(Signal::Panic));
+
+        reset_parse_count();
+        let combined = scan(&[dir.path().join("Cargo.toml")], Some(dir.path()))
+            .expect("combined scan succeeds");
+        assert_eq!(
+            parse_count(),
+            1,
+            "explicit root manifest reuses its one parse for workspace scope"
+        );
+        assert_eq!(combined.signals, repo_only.signals);
+        assert_eq!(combined.warnings, repo_only.warnings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_explicit_root_manifest_is_parsed_once_per_repo_scan() {
+        use std::os::unix::fs::symlink;
+
+        let repo = TestDir::new("scan-single-parse-symlink-repo");
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"root\"\n\n[workspace]\nmembers = []\n",
+        );
+        repo.write("src/lib.rs", "pub fn ok() {}\n");
+        write_crate(
+            &repo,
+            "vendor",
+            "pub fn excluded() { panic!(\"vendor\"); }\n",
+        );
+        let elsewhere = TestDir::new("scan-single-parse-symlink-elsewhere");
+        let link = elsewhere.path().join("Cargo.toml");
+        symlink(repo.path().join("Cargo.toml"), &link).expect("creates manifest symlink");
+
+        reset_parse_count();
+        let combined = scan(&[link], Some(repo.path())).expect("combined scan succeeds");
+        assert_eq!(
+            parse_count(),
+            1,
+            "symlinked explicit root manifest is parsed once"
+        );
+        assert_signals(
+            combined.signals,
+            &[Signal::LibraryTarget, Signal::Workspace],
+        );
+        assert!(!combined.signals.contains(Signal::Panic));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_target_probe_ignores_symlinked_source_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new("manifest-symlink-targets");
+        dir.write("lib/Cargo.toml", "[package]\nname = \"lib\"\n");
+        let real_lib = dir.write("real/lib.rs", "pub fn ok() {}\n");
+        fs::create_dir_all(dir.path().join("lib/src")).expect("creates source directory");
+        symlink(&real_lib, dir.path().join("lib/src/lib.rs")).expect("creates source symlink");
+        let symlinked_lib = scan(&[dir.path().join("lib/Cargo.toml")], None)
+            .expect("explicit manifest scan succeeds");
+        assert_signals(symlinked_lib.signals, &[]);
+
+        dir.write("regular/Cargo.toml", "[package]\nname = \"regular\"\n");
+        dir.write("regular/src/lib.rs", "pub fn ok() {}\n");
+        let regular_lib = scan(&[dir.path().join("regular/Cargo.toml")], None)
+            .expect("explicit manifest scan succeeds");
+        assert_signals(regular_lib.signals, &[Signal::LibraryTarget]);
+
+        dir.write("bin/Cargo.toml", "[package]\nname = \"bin\"\n");
+        let real_main = dir.write("real/main.rs", "fn main() {}\n");
+        fs::create_dir_all(dir.path().join("bin/src")).expect("creates source directory");
+        symlink(&real_main, dir.path().join("bin/src/main.rs")).expect("creates source symlink");
+        let symlinked_bin = scan(&[dir.path().join("bin/Cargo.toml")], None)
+            .expect("explicit manifest scan succeeds");
+        assert_signals(symlinked_bin.signals, &[]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_package_with_symlinked_manifest_is_a_package_boundary() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new("repo-symlink-manifest-boundary");
+        dir.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/included\"]\n",
+        );
+        let external = dir.write("external/Cargo.toml", "[package]\nname = \"nested\"\n");
+        dir.write(
+            "crates/nested/src/lib.rs",
+            "pub fn excluded() { panic!(\"nested\"); }\n",
+        );
+        symlink(&external, dir.path().join("crates/nested/Cargo.toml"))
+            .expect("creates manifest symlink");
+        let result = scan_repo(&dir);
+        assert_eq!(result.warnings, Vec::<String>::new());
+        assert!(!result.signals.contains(Signal::Panic));
     }
 }

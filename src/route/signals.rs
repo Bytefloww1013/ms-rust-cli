@@ -1,61 +1,238 @@
-//! Pure signal detectors over Rust source text.
+//! Signal vocabulary, rule table, and source signal detectors.
 
-use super::rules::Signal;
+use std::fmt;
+
+/// Signal detected in source text, a manifest, or a repository layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Signal {
+    /// A Rust `unsafe` block or function.
+    UnsafeCode,
+    /// An FFI marker such as `extern "C"` or `#[no_mangle]`.
+    Ffi,
+    /// A `macro_rules!` definition in source.
+    MacroRules,
+    /// A `proc-macro = true` entry or `crate-type = ["proc-macro"]` in a manifest.
+    ProcMacro,
+    /// An `async fn` or `.await` in source.
+    Async,
+    /// A panic-prone macro or method call in source.
+    Panic,
+    /// A static or thread-local item in source.
+    Statics,
+    /// A test attribute in source.
+    TestAttribute,
+    /// A `tests/` directory in a repository.
+    TestsDirectory,
+    /// A package with a library target.
+    LibraryTarget,
+    /// A package with only a binary target.
+    BinaryOnly,
+    /// A `[workspace]` table in a manifest.
+    Workspace,
+    /// A `[features]` table in a manifest.
+    Features,
+    /// A package name ending in `-sys`.
+    SysCrate,
+}
+
+/// Set of signals detected during one scan, keyed by [`Signal`] variant.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SignalSet {
+    /// One bit per [`Signal`] variant.
+    bits: u16,
+}
+
+impl SignalSet {
+    /// Every signal in enum order.
+    const ALL: [Signal; 14] = [
+        Signal::UnsafeCode,
+        Signal::Ffi,
+        Signal::MacroRules,
+        Signal::ProcMacro,
+        Signal::Async,
+        Signal::Panic,
+        Signal::Statics,
+        Signal::TestAttribute,
+        Signal::TestsDirectory,
+        Signal::LibraryTarget,
+        Signal::BinaryOnly,
+        Signal::Workspace,
+        Signal::Features,
+        Signal::SysCrate,
+    ];
+
+    /// Return the bit reserved for `signal`.
+    const fn bit(signal: Signal) -> u16 {
+        match signal {
+            Signal::UnsafeCode => 1 << 0,
+            Signal::Ffi => 1 << 1,
+            Signal::MacroRules => 1 << 2,
+            Signal::ProcMacro => 1 << 3,
+            Signal::Async => 1 << 4,
+            Signal::Panic => 1 << 5,
+            Signal::Statics => 1 << 6,
+            Signal::TestAttribute => 1 << 7,
+            Signal::TestsDirectory => 1 << 8,
+            Signal::LibraryTarget => 1 << 9,
+            Signal::BinaryOnly => 1 << 10,
+            Signal::Workspace => 1 << 11,
+            Signal::Features => 1 << 12,
+            Signal::SysCrate => 1 << 13,
+        }
+    }
+
+    /// Mark `signal` as detected.
+    pub(crate) fn insert(&mut self, signal: Signal) {
+        self.bits |= Self::bit(signal);
+    }
+
+    /// Add every signal in `other` to this set.
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.bits |= other.bits;
+    }
+
+    /// Return `true` when `signal` was detected.
+    pub(crate) fn contains(self, signal: Signal) -> bool {
+        self.bits & Self::bit(signal) != 0
+    }
+
+    /// Iterate over detected signals in enum order.
+    pub(crate) fn iter(self) -> impl Iterator<Item = Signal> {
+        Self::ALL
+            .into_iter()
+            .filter(move |signal| self.contains(*signal))
+    }
+}
+
+impl fmt::Debug for SignalSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Guideline id or section slug selected by a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// One guideline selected by its normalized id.
+    Guideline(&'static str),
+    /// Every guideline in the section selected by its slug.
+    Section(&'static str),
+}
+
+/// One rule mapping a signal to guidelines and a reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rule {
+    /// Signal that activates the rule.
+    pub(crate) signal: Signal,
+    /// Guideline ids or section slugs selected by the rule.
+    pub(crate) targets: &'static [Target],
+    /// One-line reason shown for every selected guideline.
+    pub(crate) reason: &'static str,
+}
+
+/// Rule table for routing source, manifest, and repository signals.
+pub(crate) static RULES: &[Rule] = &[
+    Rule {
+        signal: Signal::UnsafeCode,
+        targets: &[
+            Target::Guideline("M-UNSAFE"),
+            Target::Guideline("M-UNSAFE-IMPLIES-UB"),
+            Target::Guideline("M-UNSOUND"),
+        ],
+        reason: "`unsafe` block or item needs a safety reason and must stay sound",
+    },
+    Rule {
+        signal: Signal::Ffi,
+        targets: &[Target::Section("ffi-guidelines")],
+        reason: r#"`extern "C"`, `no_mangle`, or `repr(C)` crosses the FFI boundary"#,
+    },
+    Rule {
+        signal: Signal::MacroRules,
+        targets: &[Target::Section("macros-guidelines")],
+        reason: "`macro_rules!` defines a declarative macro in source",
+    },
+    Rule {
+        signal: Signal::ProcMacro,
+        targets: &[Target::Section("macros-guidelines")],
+        reason: r#"`proc-macro = true` or `crate-type = ["proc-macro"]` declares a procedural macro crate"#,
+    },
+    Rule {
+        signal: Signal::Async,
+        targets: &[Target::Guideline("M-YIELD-POINTS")],
+        reason: "`async fn` or `.await` needs yield points in long-running work",
+    },
+    Rule {
+        signal: Signal::Panic,
+        targets: &[
+            Target::Guideline("M-PANIC-CONTINUATION"),
+            Target::Guideline("M-PANIC-IS-STOP"),
+            Target::Guideline("M-PANIC-MESSAGE"),
+            Target::Guideline("M-PANIC-ON-BUG"),
+        ],
+        reason: "`panic!`, `unwrap(`, or `expect(` can stop the program",
+    },
+    Rule {
+        signal: Signal::Statics,
+        targets: &[Target::Guideline("M-AVOID-STATICS")],
+        reason: "`static mut`, `thread_local!`, or `lazy_static!` adds shared state",
+    },
+    Rule {
+        signal: Signal::TestAttribute,
+        targets: &[
+            Target::Guideline("M-INTEGRATION-TESTS"),
+            Target::Guideline("M-TEST-UTIL"),
+            Target::Guideline("M-TAUTOLOGICAL-TESTS"),
+        ],
+        reason: "`#[cfg(test)]` or `#[test]` marks test code",
+    },
+    Rule {
+        signal: Signal::TestsDirectory,
+        targets: &[
+            Target::Guideline("M-INTEGRATION-TESTS"),
+            Target::Guideline("M-TEST-UTIL"),
+            Target::Guideline("M-TAUTOLOGICAL-TESTS"),
+        ],
+        reason: "`tests/` directory holds integration tests",
+    },
+    Rule {
+        signal: Signal::LibraryTarget,
+        targets: &[
+            Target::Section("libraries-building-guidelines"),
+            Target::Section("libraries-interoperability-guidelines"),
+            Target::Section("libraries-resilience-guidelines"),
+            Target::Section("libraries-ux-guidelines"),
+        ],
+        reason: "package has a library target, so library guidelines apply",
+    },
+    Rule {
+        signal: Signal::BinaryOnly,
+        targets: &[Target::Section("application-guidelines")],
+        reason: "package has only a binary target, so application guidelines apply",
+    },
+    Rule {
+        signal: Signal::Workspace,
+        targets: &[Target::Section("project-guidelines")],
+        reason: "`Cargo.toml` declares a `[workspace]`",
+    },
+    Rule {
+        signal: Signal::Features,
+        targets: &[Target::Section("libraries-building-guidelines")],
+        reason: "`Cargo.toml` declares a `[features]` table",
+    },
+    Rule {
+        signal: Signal::SysCrate,
+        targets: &[Target::Section("libraries-building-guidelines")],
+        reason: "package name ends in `-sys`, so library building guidelines apply",
+    },
+];
 
 /// Return every source signal present in the code of Rust source text.
 ///
 /// Comments, literals, and lifetimes never count as code. The source is lexed
 /// once into tokens, and every source signal is matched over that token stream.
-pub(crate) fn source_signals(text: &str) -> Vec<Signal> {
+pub(crate) fn source_signals(text: &str) -> SignalSet {
     let tokens: Vec<Token<'_>> = TokenIter::new(text).collect();
-    match_signals(&tokens).into_signals()
-}
-
-/// Signals found while matching a token stream, stored as bits in a `u8`.
-#[derive(Debug, Default)]
-struct Found(u8);
-
-impl Found {
-    /// An `unsafe` block or item.
-    const UNSAFE_CODE: u8 = 1 << 0;
-    /// An FFI marker such as `extern "C"`, `no_mangle`, or `repr(C)`.
-    const FFI: u8 = 1 << 1;
-    /// A `macro_rules!` definition.
-    const MACRO_RULES: u8 = 1 << 2;
-    /// An `async fn` or `.await`.
-    const ASYNC: u8 = 1 << 3;
-    /// A `panic!`, `unwrap(`, or `expect(` call.
-    const PANIC: u8 = 1 << 4;
-    /// A `static mut`, `thread_local!`, or `lazy_static!` item.
-    const STATICS: u8 = 1 << 5;
-    /// A `#[test]` or `#[cfg(test)]` attribute.
-    const TEST_ATTRIBUTE: u8 = 1 << 6;
-
-    /// Mark one signal bit.
-    fn mark(&mut self, bit: u8) {
-        self.0 |= bit;
-    }
-
-    /// Return `true` when `bit` is set.
-    fn has(&self, bit: u8) -> bool {
-        self.0 & bit != 0
-    }
-
-    /// Return every set signal in output order.
-    fn into_signals(self) -> Vec<Signal> {
-        [
-            (Self::UNSAFE_CODE, Signal::UnsafeCode),
-            (Self::FFI, Signal::Ffi),
-            (Self::MACRO_RULES, Signal::MacroRules),
-            (Self::ASYNC, Signal::Async),
-            (Self::PANIC, Signal::Panic),
-            (Self::STATICS, Signal::Statics),
-            (Self::TEST_ATTRIBUTE, Signal::TestAttribute),
-        ]
-        .into_iter()
-        .filter_map(|(bit, signal)| self.has(bit).then_some(signal))
-        .collect()
-    }
+    match_signals(&tokens)
 }
 
 /// One Rust token that source signal matching can observe.
@@ -342,12 +519,12 @@ fn is_ident_char(ch: char) -> bool {
 }
 
 /// Match all seven source signals over one token stream.
-fn match_signals(tokens: &[Token<'_>]) -> Found {
-    let mut found = Found::default();
+fn match_signals(tokens: &[Token<'_>]) -> SignalSet {
+    let mut found = SignalSet::default();
     let mut repr = ReprScanner::default();
     for (index, token) in tokens.iter().copied().enumerate() {
         if repr.observe(tokens, index, token) {
-            found.mark(Found::FFI);
+            found.insert(Signal::Ffi);
         }
         match_signal_at(tokens, index, token, &mut found);
     }
@@ -355,7 +532,7 @@ fn match_signals(tokens: &[Token<'_>]) -> Found {
 }
 
 /// Match the signals that start at `tokens[index]`.
-fn match_signal_at(tokens: &[Token<'_>], index: usize, token: Token<'_>, found: &mut Found) {
+fn match_signal_at(tokens: &[Token<'_>], index: usize, token: Token<'_>, found: &mut SignalSet) {
     let next = tokens.get(index + 1).copied();
     match token {
         Token::Ident("unsafe") => {
@@ -363,52 +540,52 @@ fn match_signal_at(tokens: &[Token<'_>], index: usize, token: Token<'_>, found: 
                 next,
                 Some(Token::Punct('{') | Token::Ident("fn" | "extern" | "impl" | "trait"))
             ) {
-                found.mark(Found::UNSAFE_CODE);
+                found.insert(Signal::UnsafeCode);
             }
         }
         Token::Ident("extern") => {
             if matches!(next, Some(Token::StringLit("C" | "C-unwind"))) {
-                found.mark(Found::FFI);
+                found.insert(Signal::Ffi);
             }
         }
-        Token::Ident("no_mangle") => found.mark(Found::FFI),
+        Token::Ident("no_mangle") => found.insert(Signal::Ffi),
         Token::Ident("macro_rules") => {
             if matches!(next, Some(Token::Punct('!'))) {
-                found.mark(Found::MACRO_RULES);
+                found.insert(Signal::MacroRules);
             }
         }
         Token::Ident("async") => {
             if matches!(next, Some(Token::Ident("fn"))) {
-                found.mark(Found::ASYNC);
+                found.insert(Signal::Async);
             }
         }
         Token::Punct('.') => {
             if matches!(next, Some(Token::Ident("await"))) {
-                found.mark(Found::ASYNC);
+                found.insert(Signal::Async);
             }
         }
         Token::Ident("panic") => {
             if matches!(next, Some(Token::Punct('!'))) {
-                found.mark(Found::PANIC);
+                found.insert(Signal::Panic);
             }
         }
         Token::Ident("unwrap" | "expect") => {
             if matches!(next, Some(Token::Punct('('))) {
-                found.mark(Found::PANIC);
+                found.insert(Signal::Panic);
             }
         }
         Token::Ident("static") => {
             if matches!(next, Some(Token::Ident("mut"))) {
-                found.mark(Found::STATICS);
+                found.insert(Signal::Statics);
             }
         }
         Token::Ident("thread_local" | "lazy_static") => {
             if matches!(next, Some(Token::Punct('!'))) {
-                found.mark(Found::STATICS);
+                found.insert(Signal::Statics);
             }
         }
         Token::Punct('#') if is_test_attribute(&tokens[index..]) => {
-            found.mark(Found::TEST_ATTRIBUTE);
+            found.insert(Signal::TestAttribute);
         }
         _ => {}
     }
@@ -523,8 +700,15 @@ enum ReprItem {
 
 #[cfg(test)]
 mod tests {
-    use super::source_signals;
-    use crate::route::rules::Signal;
+    use std::collections::HashSet;
+
+    use super::{RULES, Signal, Target, source_signals as detect_source_signals};
+    use crate::corpus::corpus;
+
+    /// Return every source signal in enum order for test assertions.
+    fn source_signals(text: &str) -> Vec<Signal> {
+        detect_source_signals(text).iter().collect()
+    }
 
     /// No signal at all.
     const NONE: [Signal; 0] = [];
@@ -1101,5 +1285,45 @@ mod tests {
             source_signals("let café = \"é\"; // é unsafe\nunsafe extern \"C\" fn é_fn() {}"),
             [Signal::UnsafeCode, Signal::Ffi]
         );
+    }
+
+    #[test]
+    fn every_rule_target_exists_in_the_corpus() {
+        let corpus = corpus();
+        for rule in RULES {
+            assert!(!rule.targets.is_empty(), "{:?} has no targets", rule.signal);
+            for target in rule.targets {
+                match target {
+                    Target::Guideline(id) => {
+                        assert!(
+                            corpus.guideline(id).is_some(),
+                            "missing guideline id {id} for {:?}",
+                            rule.signal
+                        );
+                    }
+                    Target::Section(slug) => {
+                        assert!(
+                            corpus.section_by_slug(slug).is_some(),
+                            "missing section slug {slug} for {:?}",
+                            rule.signal
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rule_table_has_one_rule_per_signal_and_nonempty_reasons() {
+        let mut seen = HashSet::new();
+        for rule in RULES {
+            assert!(
+                seen.insert(rule.signal),
+                "duplicate rule for {:?}",
+                rule.signal
+            );
+            assert_ne!(rule.reason.trim(), "");
+            assert!(!rule.reason.contains('\n'), "reason is not one line");
+        }
     }
 }

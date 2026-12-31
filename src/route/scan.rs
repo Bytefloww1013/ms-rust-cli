@@ -1,5 +1,6 @@
 //! Manifest interpretation and Repository Scan across explicit files and repositories.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -7,8 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use glob::{MatchOptions, Pattern};
 use toml::{Table, Value};
 
-use super::rules::Signal;
-use super::signals;
+use super::signals::{self, Signal, SignalSet};
 use crate::error::CliError;
 
 /// Maximum number of `.rs` files read during one repository scan.
@@ -20,8 +20,8 @@ const MAX_FILE_BYTES: u64 = 1_000_000;
 /// Signals, warnings, and file-cap status from one Repository Scan.
 #[derive(Debug)]
 pub(super) struct ScanResult {
-    /// Detected signals in encounter order.
-    pub(super) signals: Vec<Signal>,
+    /// Detected signals.
+    pub(super) signals: SignalSet,
     /// One-line warnings for unreadable, non-UTF-8, or unparseable inputs.
     pub(super) warnings: Vec<String>,
     /// Whether the repository scan hit the `.rs` file limit.
@@ -40,14 +40,28 @@ pub(super) struct ScanResult {
 /// repository path is missing, not a directory, or cannot be scanned.
 pub(super) fn scan(files: &[PathBuf], repo: Option<&Path>) -> Result<ScanResult, CliError> {
     let mut state = ScanState {
-        signals: Vec::new(),
+        signals: SignalSet::default(),
         rs_files: 0,
         truncated: false,
         warnings: Vec::new(),
+        explicit: HashMap::new(),
     };
     for path in files {
         let text = read_file(path)?;
-        collect_file_signals(path, &text, &mut state.signals, &mut state.warnings);
+        let manifest = match file_kind(path) {
+            FileKind::Manifest => {
+                collect_manifest_signals(path, &text, &mut state.signals, &mut state.warnings)
+            }
+            FileKind::RustSource => {
+                state.signals.merge(signals::source_signals(&text));
+                if is_in_tests_directory(path) {
+                    state.signals.insert(Signal::TestsDirectory);
+                }
+                None
+            }
+            FileKind::Other => None,
+        };
+        state.explicit.insert(path_key(path), manifest);
     }
     if let Some(repo) = repo {
         scan_repo(repo, &mut state)?;
@@ -61,14 +75,47 @@ pub(super) fn scan(files: &[PathBuf], repo: Option<&Path>) -> Result<ScanResult,
 
 /// Signals and counters collected during one Repository Scan.
 struct ScanState {
-    /// Detected signals in encounter order.
-    signals: Vec<Signal>,
+    /// Detected signals.
+    signals: SignalSet,
     /// Number of `.rs` files read so far.
     rs_files: usize,
     /// Whether another `.rs` file was skipped after the cap.
     truncated: bool,
     /// One-line warnings for entries skipped during the walk.
     warnings: Vec<String>,
+    /// Explicit `--file` paths already read, mapped to their parsed manifest table.
+    explicit: HashMap<PathBuf, Option<Table>>,
+}
+
+/// How scanning interprets a file path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    /// A `Cargo.toml` manifest.
+    Manifest,
+    /// A `.rs` Rust source file.
+    RustSource,
+    /// Any other file, which contributes no signals.
+    Other,
+}
+
+/// Classify `path` by the same file-kind rule for explicit files and repo walks.
+fn file_kind(path: &Path) -> FileKind {
+    let is_manifest = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "Cargo.toml");
+    if is_manifest {
+        FileKind::Manifest
+    } else if path.extension().is_some_and(|extension| extension == "rs") {
+        FileKind::RustSource
+    } else {
+        FileKind::Other
+    }
+}
+
+/// Return a comparable path key, resolving symlinks when `path` exists.
+fn path_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
 }
 
 /// Read a file as UTF-8 text, naming the path on failure.
@@ -79,40 +126,26 @@ fn read_file(path: &Path) -> Result<String, CliError> {
     })
 }
 
-/// Detect signals in one explicit `--file` input.
-fn collect_file_signals(
-    path: &Path,
-    text: &str,
-    signals: &mut Vec<Signal>,
-    warnings: &mut Vec<String>,
-) {
-    let is_manifest = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "Cargo.toml");
-    if is_manifest {
-        collect_manifest_signals(path, text, signals, warnings);
-    } else {
-        signals.extend(signals::source_signals(text));
-        if is_in_tests_directory(path) {
-            signals.push(Signal::TestsDirectory);
-        }
-    }
-}
-
 /// Add manifest signals for `text`, warning once when its TOML does not parse.
+///
+/// Returns the parsed TOML table when parsing succeeds so an explicit root
+/// manifest can still supply the repository scope without reading it twice.
 fn collect_manifest_signals(
     path: &Path,
     text: &str,
-    signals: &mut Vec<Signal>,
+    signals: &mut SignalSet,
     warnings: &mut Vec<String>,
-) {
+) -> Option<Table> {
     match parse_manifest(text) {
         Ok(parsed) => {
-            signals.extend(package_target_signals(&parsed.manifest, path.parent()));
-            signals.extend(parsed.manifest.signals);
+            signals.merge(package_target_signals(&parsed.manifest, path.parent()));
+            signals.merge(parsed.manifest.signals);
+            Some(parsed.table)
         }
-        Err(error) => warnings.push(manifest_parse_warning(path, &error)),
+        Err(error) => {
+            warnings.push(manifest_parse_warning(path, &error));
+            None
+        }
     }
 }
 
@@ -208,7 +241,7 @@ fn walk_entries(
             match fs::read_dir(&path) {
                 Ok(child_dir) => {
                     if included && name == "tests" {
-                        state.signals.push(Signal::TestsDirectory);
+                        state.signals.insert(Signal::TestsDirectory);
                     }
                     walk_entries(&path, child_dir, included, manifest, state);
                 }
@@ -219,37 +252,43 @@ fn walk_entries(
                 }
             }
         } else if included && file_type.is_file() {
-            if manifest.is_some_and(|manifest| manifest.path == path) {
+            if manifest.is_some_and(|manifest| manifest.path == path)
+                || state.explicit.contains_key(&path_key(&path))
+            {
                 continue;
             }
-            scan_file(&path, &name, metadata.len(), state);
+            scan_file(&path, metadata.len(), state);
         }
     }
 }
 
-/// Scan one repository file when its name, type, and size qualify.
-fn scan_file(path: &Path, name: &str, size: u64, state: &mut ScanState) {
-    if name == "Cargo.toml" {
-        if size > MAX_FILE_BYTES {
-            return;
+/// Scan one repository file when its kind and size qualify.
+fn scan_file(path: &Path, size: u64, state: &mut ScanState) {
+    match file_kind(path) {
+        FileKind::Manifest => {
+            if size > MAX_FILE_BYTES {
+                return;
+            }
+            let Some(text) = read_repo_file(path, &mut state.warnings) else {
+                return;
+            };
+            let _ = collect_manifest_signals(path, &text, &mut state.signals, &mut state.warnings);
         }
-        let Some(text) = read_repo_file(path, &mut state.warnings) else {
-            return;
-        };
-        collect_manifest_signals(path, &text, &mut state.signals, &mut state.warnings);
-    } else if path.extension().is_some_and(|extension| extension == "rs") {
-        if size > MAX_FILE_BYTES {
-            return;
+        FileKind::RustSource => {
+            if size > MAX_FILE_BYTES {
+                return;
+            }
+            if state.rs_files >= MAX_RS_FILES {
+                state.truncated = true;
+                return;
+            }
+            let Some(text) = read_repo_file(path, &mut state.warnings) else {
+                return;
+            };
+            state.rs_files += 1;
+            state.signals.merge(signals::source_signals(&text));
         }
-        if state.rs_files >= MAX_RS_FILES {
-            state.truncated = true;
-            return;
-        }
-        let Some(text) = read_repo_file(path, &mut state.warnings) else {
-            return;
-        };
-        state.rs_files += 1;
-        state.signals.extend(signals::source_signals(&text));
+        FileKind::Other => {}
     }
 }
 
@@ -288,13 +327,20 @@ fn scan_root_manifest(root: &Path, state: &mut ScanState) -> Option<RootManifest
         return None;
     }
     let real_root = fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
+    if let Some(explicit_manifest) = state.explicit.get(&path_key(&path)) {
+        let scope = match explicit_manifest {
+            Some(table) => RepoScope::from_table(table, root, real_root, &mut state.warnings),
+            None => RepoScope::empty(root, real_root),
+        };
+        return Some(RootManifest { path, scope });
+    }
     let scope = match root_manifest_text(&path, &mut state.warnings) {
         Some(text) => match parse_manifest(&text) {
             Ok(ParsedManifest { table, manifest }) => {
                 state
                     .signals
-                    .extend(package_target_signals(&manifest, Some(root)));
-                state.signals.extend(manifest.signals);
+                    .merge(package_target_signals(&manifest, Some(root)));
+                state.signals.merge(manifest.signals);
                 RepoScope::from_table(&table, root, real_root, &mut state.warnings)
             }
             Err(error) => {
@@ -539,7 +585,7 @@ struct Manifest {
     /// The manifest has a `[[bin]]` table.
     has_bin_table: bool,
     /// Signals declared directly in the manifest text.
-    signals: Vec<Signal>,
+    signals: SignalSet,
 }
 
 /// One parsed `Cargo.toml`: its TOML table and the manifest facts read from it.
@@ -561,12 +607,12 @@ fn parse_manifest(text: &str) -> Result<ParsedManifest, toml::de::Error> {
     let table = toml::from_str::<Table>(text)?;
     let package = table.get("package").and_then(Value::as_table);
     let lib = table.get("lib").and_then(Value::as_table);
-    let mut signals = Vec::new();
+    let mut signals = SignalSet::default();
     let package_name = package
         .and_then(|package| package.get("name"))
         .and_then(Value::as_str);
     if package_name.is_some_and(|name| name.ends_with("-sys")) {
-        signals.push(Signal::SysCrate);
+        signals.insert(Signal::SysCrate);
     }
     // `proc_macro` is the older spelling, which Cargo reads before the 2024
     // edition. Cargo also accepts a `proc-macro` element in `crate-type` (or
@@ -583,13 +629,13 @@ fn parse_manifest(text: &str) -> Result<ParsedManifest, toml::de::Error> {
         })
     });
     if proc_macro || proc_macro_crate_type {
-        signals.push(Signal::ProcMacro);
+        signals.insert(Signal::ProcMacro);
     }
     if table.get("features").is_some_and(Value::is_table) {
-        signals.push(Signal::Features);
+        signals.insert(Signal::Features);
     }
     if table.get("workspace").is_some_and(Value::is_table) {
-        signals.push(Signal::Workspace);
+        signals.insert(Signal::Workspace);
     }
     let bins = table.get("bin").and_then(Value::as_array);
     let manifest = Manifest {
@@ -602,22 +648,24 @@ fn parse_manifest(text: &str) -> Result<ParsedManifest, toml::de::Error> {
 }
 
 /// Return layout signals for a package manifest in `dir`.
-fn package_target_signals(manifest: &Manifest, dir: Option<&Path>) -> Vec<Signal> {
+fn package_target_signals(manifest: &Manifest, dir: Option<&Path>) -> SignalSet {
+    let mut signals = SignalSet::default();
     let is_package = manifest.has_package || manifest.has_lib_table || manifest.has_bin_table;
     if !is_package {
-        return Vec::new();
+        return signals;
     }
     let has_lib =
         manifest.has_lib_table || dir.is_some_and(|dir| is_regular_file(&dir.join("src/lib.rs")));
     if has_lib {
-        return vec![Signal::LibraryTarget];
+        signals.insert(Signal::LibraryTarget);
+        return signals;
     }
     let has_bin =
         manifest.has_bin_table || dir.is_some_and(|dir| is_regular_file(&dir.join("src/main.rs")));
     if has_bin {
-        return vec![Signal::BinaryOnly];
+        signals.insert(Signal::BinaryOnly);
     }
-    Vec::new()
+    signals
 }
 
 /// Return `true` when `path` is a regular file and not a symlink.
@@ -642,7 +690,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{MAX_FILE_BYTES, MAX_RS_FILES, ScanResult, scan};
-    use crate::route::rules::Signal;
+    use crate::route::signals::{Signal, SignalSet};
 
     /// Temporary directory tree removed when the test ends.
     struct TestDir {
@@ -707,13 +755,11 @@ mod tests {
         dir.write(&format!("{relative}/src/lib.rs"), source);
     }
 
-    /// Count how many times `signal` appears in `result`.
-    fn count_signal(result: &ScanResult, signal: Signal) -> usize {
-        result
-            .signals
-            .iter()
-            .filter(|detected| **detected == signal)
-            .count()
+    /// Assert that `signals` holds exactly `expected` in enum order.
+    #[track_caller]
+    fn assert_signals(signals: SignalSet, expected: &[Signal]) {
+        let actual: Vec<Signal> = signals.iter().collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -738,15 +784,15 @@ members = []
 ",
         );
         assert_eq!(result.warnings, Vec::<String>::new());
-        assert_eq!(
+        assert_signals(
             result.signals,
-            [
-                Signal::LibraryTarget,
-                Signal::SysCrate,
+            &[
                 Signal::ProcMacro,
-                Signal::Features,
+                Signal::LibraryTarget,
                 Signal::Workspace,
-            ]
+                Signal::Features,
+                Signal::SysCrate,
+            ],
         );
     }
 
@@ -767,10 +813,10 @@ path = \"src/main.rs\"
 ",
         );
         assert_eq!(result.warnings, Vec::<String>::new());
-        assert_eq!(result.signals, [Signal::BinaryOnly]);
+        assert_signals(result.signals, &[Signal::BinaryOnly]);
 
         let no_proc_macro = scan_manifest(&dir, "no-macro", "[lib]\nproc-macro = false\n");
-        assert_eq!(no_proc_macro.signals, [Signal::LibraryTarget]);
+        assert_signals(no_proc_macro.signals, &[Signal::LibraryTarget]);
     }
 
     #[test]
@@ -787,8 +833,8 @@ name = \"not-a-macro\"
 proc-macro = true
 ",
         );
-        assert!(!result.signals.contains(&Signal::ProcMacro));
-        assert_eq!(result.signals, []);
+        assert!(!result.signals.contains(Signal::ProcMacro));
+        assert_signals(result.signals, &[]);
     }
 
     #[test]
@@ -806,7 +852,7 @@ description = \"\"\"
 \"\"\"
 ",
         );
-        assert_eq!(result.signals, []);
+        assert_signals(result.signals, &[]);
     }
 
     #[test]
@@ -822,15 +868,15 @@ features.default = []
 workspace.members = [\"a\"]
 ",
         );
-        assert_eq!(
+        assert_signals(
             dotted.signals,
-            [
-                Signal::LibraryTarget,
-                Signal::SysCrate,
+            &[
                 Signal::ProcMacro,
-                Signal::Features,
+                Signal::LibraryTarget,
                 Signal::Workspace,
-            ]
+                Signal::Features,
+                Signal::SysCrate,
+            ],
         );
 
         let inline = scan_manifest(
@@ -844,15 +890,15 @@ features = { default = [] }
 workspace = { members = [\"a\"] }
 ",
         );
-        assert_eq!(
+        assert_signals(
             inline.signals,
-            [
-                Signal::LibraryTarget,
-                Signal::SysCrate,
+            &[
                 Signal::ProcMacro,
-                Signal::Features,
+                Signal::LibraryTarget,
                 Signal::Workspace,
-            ]
+                Signal::Features,
+                Signal::SysCrate,
+            ],
         );
     }
 
@@ -863,7 +909,7 @@ workspace = { members = [\"a\"] }
             (
                 "older",
                 "[lib]\nproc_macro = true\n",
-                vec![Signal::LibraryTarget, Signal::ProcMacro],
+                vec![Signal::ProcMacro, Signal::LibraryTarget],
             ),
             (
                 "false",
@@ -873,36 +919,36 @@ workspace = { members = [\"a\"] }
             (
                 "crate-type",
                 "[lib]\ncrate-type = [\"proc-macro\"]\n",
-                vec![Signal::LibraryTarget, Signal::ProcMacro],
+                vec![Signal::ProcMacro, Signal::LibraryTarget],
             ),
             (
                 "crate_type",
                 "[lib]\ncrate_type = [\"proc-macro\"]\n",
-                vec![Signal::LibraryTarget, Signal::ProcMacro],
+                vec![Signal::ProcMacro, Signal::LibraryTarget],
             ),
             (
                 "cdylib",
                 "[lib]\ncrate-type = [\"cdylib\", \"proc-macro\"]\n",
-                vec![Signal::LibraryTarget, Signal::ProcMacro],
+                vec![Signal::ProcMacro, Signal::LibraryTarget],
             ),
             (
                 "rlib",
                 "[lib]\ncrate_type = [\"rlib\", \"proc-macro\"]\n",
-                vec![Signal::LibraryTarget, Signal::ProcMacro],
+                vec![Signal::ProcMacro, Signal::LibraryTarget],
             ),
             (
                 "dotted",
                 "lib.crate-type = [\"proc-macro\"]\n",
-                vec![Signal::LibraryTarget, Signal::ProcMacro],
+                vec![Signal::ProcMacro, Signal::LibraryTarget],
             ),
             (
                 "inline",
                 "lib = { crate-type = [\"proc-macro\"] }\n",
-                vec![Signal::LibraryTarget, Signal::ProcMacro],
+                vec![Signal::ProcMacro, Signal::LibraryTarget],
             ),
         ] {
             let result = scan_manifest(&dir, case, text);
-            assert_eq!(result.signals, expected, "{case}");
+            assert_signals(result.signals, &expected);
         }
 
         for (case, text) in [
@@ -919,7 +965,7 @@ workspace = { members = [\"a\"] }
             ("bool", "[lib]\ncrate-type = true\n"),
         ] {
             let result = scan_manifest(&dir, case, text);
-            assert_eq!(result.signals, [Signal::LibraryTarget], "{case}");
+            assert_signals(result.signals, &[Signal::LibraryTarget]);
         }
 
         for (case, text) in [
@@ -942,7 +988,7 @@ workspace = { members = [\"a\"] }
             ),
         ] {
             let result = scan_manifest(&dir, case, text);
-            assert!(!result.signals.contains(&Signal::ProcMacro), "{case}");
+            assert!(!result.signals.contains(Signal::ProcMacro), "{case}");
         }
 
         let both = scan_manifest(
@@ -950,7 +996,7 @@ workspace = { members = [\"a\"] }
             "both",
             "[lib]\nproc-macro = true\ncrate-type = [\"proc-macro\"]\n",
         );
-        assert_eq!(both.signals, [Signal::LibraryTarget, Signal::ProcMacro]);
+        assert_signals(both.signals, &[Signal::ProcMacro, Signal::LibraryTarget]);
     }
 
     #[test]
@@ -968,7 +1014,7 @@ workspace = { members = [\"a\"] }
         ] {
             let path = dir.write(&format!("{case}/Cargo.toml"), text);
             let result = scan(&[path.clone()], None).expect("explicit manifest scan succeeds");
-            assert_eq!(result.signals, [], "{case}");
+            assert_signals(result.signals, &[]);
             assert_eq!(result.warnings.len(), 1, "{case}: {:?}", result.warnings);
             let warning = &result.warnings[0];
             assert_eq!(warning.lines().count(), 1, "{warning}");
@@ -987,7 +1033,7 @@ workspace = { members = [\"a\"] }
             ("lints", "[workspace.lints.clippy]\nall = \"warn\"\n"),
         ] {
             let result = scan_manifest(&dir, case, text);
-            assert_eq!(result.signals, [Signal::Workspace], "{case}");
+            assert_signals(result.signals, &[Signal::Workspace]);
         }
     }
 
@@ -998,23 +1044,23 @@ workspace = { members = [\"a\"] }
         dir.write("lib/src/lib.rs", "pub fn ok() {}\n");
         let lib = scan(&[dir.path().join("lib/Cargo.toml")], None)
             .expect("explicit manifest scan succeeds");
-        assert_eq!(lib.signals, [Signal::LibraryTarget]);
+        assert_signals(lib.signals, &[Signal::LibraryTarget]);
 
         dir.write("bin/Cargo.toml", "[package]\nname = \"bin\"\n");
         dir.write("bin/src/main.rs", "fn main() {}\n");
         let binary = scan(&[dir.path().join("bin/Cargo.toml")], None)
             .expect("explicit manifest scan succeeds");
-        assert_eq!(binary.signals, [Signal::BinaryOnly]);
+        assert_signals(binary.signals, &[Signal::BinaryOnly]);
 
         dir.write("mixed/Cargo.toml", "[package]\nname = \"mixed\"\n");
         dir.write("mixed/src/lib.rs", "pub fn ok() {}\n");
         dir.write("mixed/src/main.rs", "fn main() {}\n");
         let mixed = scan(&[dir.path().join("mixed/Cargo.toml")], None)
             .expect("explicit manifest scan succeeds");
-        assert_eq!(mixed.signals, [Signal::LibraryTarget]);
+        assert_signals(mixed.signals, &[Signal::LibraryTarget]);
 
         let empty = scan_manifest(&dir, "empty", "[package]\nname = \"empty\"\n");
-        assert_eq!(empty.signals, []);
+        assert_signals(empty.signals, &[]);
     }
 
     #[test]
@@ -1022,12 +1068,102 @@ workspace = { members = [\"a\"] }
         let dir = TestDir::new("explicit-tests");
         let tests_file = dir.write("tests/smoke.rs", "pub unsafe fn works() {}\n");
         let result = scan(&[tests_file], None).expect("explicit file scan succeeds");
-        assert_eq!(result.signals, [Signal::UnsafeCode, Signal::TestsDirectory]);
+        assert_signals(
+            result.signals,
+            &[Signal::UnsafeCode, Signal::TestsDirectory],
+        );
         assert_eq!(result.warnings, Vec::<String>::new());
 
         let plain = dir.write("plain.rs", "pub fn ok() {}\n");
         let result = scan(&[plain], None).expect("explicit file scan succeeds");
-        assert_eq!(result.signals, []);
+        assert_signals(result.signals, &[]);
+    }
+
+    #[test]
+    fn explicit_non_rust_file_produces_no_signals_or_warning() {
+        let dir = TestDir::new("explicit-other");
+        for (relative, contents) in [
+            ("notes.md", "unsafe { panic!(); }\n"),
+            ("notes.txt", "#[repr(C)]\n"),
+            ("tests/notes.md", "unsafe {}\n"),
+        ] {
+            let path = dir.write(relative, contents);
+            let result = scan(&[path], None).expect("explicit non-Rust file scan succeeds");
+            assert_signals(result.signals, &[]);
+            assert_eq!(result.warnings, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn explicit_root_manifest_is_not_processed_twice_by_repo_walk() {
+        let dir = TestDir::new("explicit-root-manifest-repo");
+        dir.write(
+            "Cargo.toml",
+            "[package]\nname = \"root-sys\"\n\n[lib]\nproc-macro = true\n\n\
+             [features]\n\n[workspace]\nmembers = [\"crates/*\"]\n",
+        );
+        dir.write("src/lib.rs", "pub fn ok() {}\n");
+        write_crate(&dir, "crates/member", "pub unsafe fn member() {}\n");
+        let repo_only = scan_repo(&dir);
+        let dotted_manifest = dir.path().join(".").join("Cargo.toml");
+        let combined = scan(&[dotted_manifest], Some(dir.path())).expect("combined scan succeeds");
+        assert_eq!(combined.warnings, repo_only.warnings);
+        assert_eq!(combined.signals, repo_only.signals);
+        assert_signals(
+            combined.signals,
+            &[
+                Signal::UnsafeCode,
+                Signal::ProcMacro,
+                Signal::LibraryTarget,
+                Signal::Workspace,
+                Signal::Features,
+                Signal::SysCrate,
+            ],
+        );
+
+        let invalid_dir = TestDir::new("explicit-invalid-root-manifest-repo");
+        let invalid_manifest = invalid_dir.write(
+            "Cargo.toml",
+            "[package]\nname = \"broken-sys\"\n\n[dependencies\n",
+        );
+        write_crate(
+            &invalid_dir,
+            "crates/vendor",
+            "pub fn excluded() { panic!(\"vendor\"); }\n",
+        );
+        let combined = scan(&[invalid_manifest.clone()], Some(invalid_dir.path()))
+            .expect("combined scan succeeds");
+        assert_eq!(combined.warnings.len(), 1, "{:?}", combined.warnings);
+        assert!(
+            combined.warnings[0].contains(&invalid_manifest.display().to_string()),
+            "{:?}",
+            combined.warnings
+        );
+        assert!(
+            combined.warnings[0].contains("cannot parse"),
+            "{:?}",
+            combined.warnings
+        );
+        assert_signals(combined.signals, &[]);
+    }
+
+    #[test]
+    fn explicit_nested_manifest_is_not_processed_twice_by_repo_walk() {
+        let dir = TestDir::new("explicit-nested-manifest-repo");
+        dir.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        let broken = dir.write(
+            "crates/broken/Cargo.toml",
+            "[package]\nname = \"broken-sys\"\n\n[dependencies\n",
+        );
+        dir.write("crates/ok/src/lib.rs", "pub fn ok() {}\n");
+        let combined = scan(&[broken.clone()], Some(dir.path())).expect("combined scan succeeds");
+        assert_eq!(combined.warnings.len(), 1, "{:?}", combined.warnings);
+        assert!(
+            combined.warnings[0].contains(&broken.display().to_string()),
+            "{:?}",
+            combined.warnings
+        );
+        assert_signals(combined.signals, &[Signal::Workspace]);
     }
 
     #[test]
@@ -1037,9 +1173,9 @@ workspace = { members = [\"a\"] }
         dir.write("src/lib.rs", "pub fn ok() {}\n");
         dir.write("tests/smoke.rs", "pub fn helper() {}\n");
         let result = scan_repo(&dir);
-        assert_eq!(
+        assert_signals(
             result.signals,
-            [Signal::LibraryTarget, Signal::TestsDirectory]
+            &[Signal::TestsDirectory, Signal::LibraryTarget],
         );
         assert_eq!(result.warnings, Vec::<String>::new());
         assert!(!result.truncated_rs_files);
@@ -1123,8 +1259,8 @@ patched = { path = "patched" }
         }
         let result = scan_repo(&dir);
         assert_eq!(result.warnings, Vec::<String>::new());
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 8);
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(result.signals.contains(Signal::UnsafeCode));
+        assert!(!result.signals.contains(Signal::Panic));
     }
 
     #[test]
@@ -1140,13 +1276,13 @@ patched = { path = "patched" }
             "pub fn excluded() { panic!(\"vendor\"); }\n",
         );
         let result = scan_repo(&quoted);
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(!result.signals.contains(Signal::Panic));
 
         let dotted = TestDir::new("repo-workspace-dotted");
         dotted.write("Cargo.toml", "workspace.members = [\"crates/*\"]\n");
         write_crate(&dotted, "crates/a", "pub unsafe fn included() {}\n");
         let result = scan_repo(&dotted);
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 1);
+        assert!(result.signals.contains(Signal::UnsafeCode));
 
         let multi_line = TestDir::new("repo-workspace-multiline");
         multi_line.write(
@@ -1156,7 +1292,7 @@ patched = { path = "patched" }
         write_crate(&multi_line, "crates/a", "pub unsafe fn included() {}\n");
         write_crate(&multi_line, "tools/x", "pub unsafe fn included() {}\n");
         let result = scan_repo(&multi_line);
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 2);
+        assert!(result.signals.contains(Signal::UnsafeCode));
     }
 
     #[test]
@@ -1192,8 +1328,8 @@ patched = { path = "patched" }
         }
         let result = scan_repo(&dir);
         assert_eq!(result.warnings, Vec::<String>::new());
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 6);
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(result.signals.contains(Signal::UnsafeCode));
+        assert!(!result.signals.contains(Signal::Panic));
     }
 
     #[test]
@@ -1220,8 +1356,8 @@ patched = { path = "patched" }
             "pub fn excluded() { panic!(\"excluded\"); }\n",
         );
         let result = scan_repo(&dir);
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 2);
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(result.signals.contains(Signal::UnsafeCode));
+        assert!(!result.signals.contains(Signal::Panic));
     }
 
     #[test]
@@ -1233,7 +1369,7 @@ patched = { path = "patched" }
         );
         write_crate(&dir, "crates/excluded", "pub unsafe fn included() {}\n");
         let result = scan_repo(&dir);
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 1);
+        assert!(result.signals.contains(Signal::UnsafeCode));
     }
 
     #[test]
@@ -1257,8 +1393,8 @@ patched = { path = "patched" }
             "pub fn excluded() { panic!(\"excluded\"); }\n",
         );
         let result = scan_repo(&dir);
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 2);
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(result.signals.contains(Signal::UnsafeCode));
+        assert!(!result.signals.contains(Signal::Panic));
     }
 
     #[test]
@@ -1276,8 +1412,8 @@ patched = { path = "patched" }
         write_crate(&parent, "crates/other", "pub unsafe fn included() {}\n");
         let result = scan_repo(&parent);
         assert_eq!(result.warnings, Vec::<String>::new());
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 1);
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(result.signals.contains(Signal::UnsafeCode));
+        assert!(!result.signals.contains(Signal::Panic));
 
         let bad_glob = TestDir::new("repo-member-bad-glob");
         bad_glob.write(
@@ -1297,8 +1433,8 @@ patched = { path = "patched" }
             "{:?}",
             result.warnings
         );
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 1);
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(result.signals.contains(Signal::UnsafeCode));
+        assert!(!result.signals.contains(Signal::Panic));
     }
 
     #[test]
@@ -1313,7 +1449,7 @@ patched = { path = "patched" }
         write_crate(&dir, "helper", "pub unsafe fn included() {}\n");
         let result = scan_repo(&dir);
         assert_eq!(result.warnings, Vec::<String>::new());
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 2);
+        assert!(result.signals.contains(Signal::UnsafeCode));
     }
 
     #[test]
@@ -1328,8 +1464,8 @@ patched = { path = "patched" }
         write_crate(&dir, &deep, "pub fn excluded() { panic!(\"deep\"); }\n");
         write_crate(&dir, &format!("{deep}/x"), "pub unsafe fn included() {}\n");
         let result = scan_repo(&dir);
-        assert_eq!(count_signal(&result, Signal::UnsafeCode), 1);
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(result.signals.contains(Signal::UnsafeCode));
+        assert!(!result.signals.contains(Signal::Panic));
     }
 
     #[test]
@@ -1342,8 +1478,8 @@ patched = { path = "patched" }
         let good_file = dir.write("good.rs", "pub unsafe fn good() {}\n");
         let result =
             scan(&[bad_manifest.clone(), good_file], None).expect("explicit file scan succeeds");
-        assert!(result.signals.contains(&Signal::UnsafeCode));
-        assert!(!result.signals.contains(&Signal::SysCrate));
+        assert!(result.signals.contains(Signal::UnsafeCode));
+        assert!(!result.signals.contains(Signal::SysCrate));
         assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
         let warning = &result.warnings[0];
         assert_eq!(warning.lines().count(), 1, "{warning}");
@@ -1371,9 +1507,9 @@ patched = { path = "patched" }
         dir.write("crates/broken/src/lib.rs", "pub fn ok() {}\n");
         write_crate(&dir, "crates/good", "pub unsafe fn good() {}\n");
         let result = scan_repo(&dir);
-        assert!(result.signals.contains(&Signal::UnsafeCode));
-        assert!(!result.signals.contains(&Signal::SysCrate));
-        assert!(!result.signals.contains(&Signal::ProcMacro));
+        assert!(result.signals.contains(Signal::UnsafeCode));
+        assert!(!result.signals.contains(Signal::SysCrate));
+        assert!(!result.signals.contains(Signal::ProcMacro));
         assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
         let warning = &result.warnings[0];
         assert_eq!(warning.lines().count(), 1, "{warning}");
@@ -1412,7 +1548,7 @@ patched = { path = "patched" }
             warning.contains("skipped its signals and nested packages"),
             "{warning}"
         );
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(!result.signals.contains(Signal::Panic));
 
         let oversized = TestDir::new("root-oversized");
         let oversized_manifest =
@@ -1442,7 +1578,7 @@ patched = { path = "patched" }
             warning.contains("skipped its signals and nested packages"),
             "{warning}"
         );
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(!result.signals.contains(Signal::Panic));
     }
 
     #[cfg(unix)]
@@ -1474,7 +1610,7 @@ patched = { path = "patched" }
             warning.contains("skipped its signals and nested packages"),
             "{warning}"
         );
-        assert_eq!(count_signal(&result, Signal::Panic), 0);
+        assert!(!result.signals.contains(Signal::Panic));
     }
 
     #[test]
@@ -1485,7 +1621,7 @@ patched = { path = "patched" }
         let oversized = format!("// {}\nunsafe {{ }}\n", "x".repeat(MAX_FILE_BYTES as usize));
         dir.write("src/huge.rs", &oversized);
         let result = scan_repo(&dir);
-        assert_eq!(result.signals, [Signal::LibraryTarget]);
+        assert_signals(result.signals, &[Signal::LibraryTarget]);
         assert_eq!(result.warnings, Vec::<String>::new());
         assert!(!result.truncated_rs_files);
     }
@@ -1500,7 +1636,7 @@ patched = { path = "patched" }
         let result = scan_repo(&dir);
         assert!(result.truncated_rs_files);
         assert_eq!(result.warnings, Vec::<String>::new());
-        assert_eq!(result.signals, []);
+        assert_signals(result.signals, &[]);
     }
 
     #[test]

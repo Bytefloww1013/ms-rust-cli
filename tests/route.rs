@@ -1876,6 +1876,93 @@ fn multiple_file_flags_combine_signals() {
 }
 
 #[test]
+fn explicit_non_rust_file_is_ignored_without_warning() {
+    let dir = TestDir::new("explicit-non-rust");
+    let notes = dir.write("notes.md", "unsafe { panic!(); }\nmacro_rules! x {}\n");
+    dir.write("src/lib.rs", "pub fn ok() {}\n");
+
+    let output = run(&["route", "--file", path_arg(&notes), "--json"]);
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
+
+    let with_repo = run(&[
+        "route",
+        "--file",
+        path_arg(&notes),
+        "--repo",
+        path_arg(&dir.path),
+        "--json",
+    ]);
+    assert_eq!(with_repo.exit_code, 0, "stderr: {}", stderr(&with_repo));
+    assert_eq!(stderr(&with_repo), "");
+    let doc: Value = serde_json::from_str(&stdout(&with_repo)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
+
+    let source = dir.write("plain.rs", "pub unsafe fn ok() {}\n");
+    let doc = json_doc(&run(&["route", "--file", path_arg(&source), "--json"]));
+    assert_baseline(&doc);
+    assert!(ids(selected(&doc)).contains(&"M-UNSAFE"));
+}
+
+#[test]
+fn explicit_root_manifest_with_repo_warns_once_and_matches_repo_scan() {
+    let dir = TestDir::new("explicit-root-manifest");
+    let manifest = dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"root-sys\"\n\n[lib]\nproc-macro = true\n\n\
+         [features]\n\n[workspace]\nmembers = []\n",
+    );
+    dir.write("src/lib.rs", "pub unsafe fn ok() {}\n");
+
+    let combined = run(&[
+        "route",
+        "--file",
+        path_arg(&manifest),
+        "--repo",
+        path_arg(&dir.path),
+        "--json",
+    ]);
+    let repo_only = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert_eq!(combined.exit_code, 0, "stderr: {}", stderr(&combined));
+    assert_eq!(stderr(&combined), "");
+    let combined_doc: Value =
+        serde_json::from_str(&stdout(&combined)).expect("combined stdout is valid JSON");
+    let repo_doc: Value =
+        serde_json::from_str(&stdout(&repo_only)).expect("repo stdout is valid JSON");
+    assert_eq!(combined_doc, repo_doc);
+
+    let invalid = TestDir::new("explicit-root-manifest-invalid");
+    let invalid_manifest = invalid.write(
+        "Cargo.toml",
+        "[package]\nname = \"broken-sys\"\n\n[dependencies\n",
+    );
+    let output = run(&[
+        "route",
+        "--file",
+        path_arg(&invalid_manifest),
+        "--repo",
+        path_arg(&invalid.path),
+        "--json",
+    ]);
+    assert_eq!(output.exit_code, 0, "stderr: {}", stderr(&output));
+    let warn = stderr(&output);
+    let lines: Vec<&str> = warn.lines().collect();
+    assert_eq!(lines.len(), 1, "expected one warning, got:\n{warn}");
+    assert!(lines[0].contains(path_arg(&invalid_manifest)), "{warn}");
+    assert!(lines[0].contains("cannot parse"), "{warn}");
+    let doc: Value = serde_json::from_str(&stdout(&output)).expect("stdout is valid JSON");
+    assert_baseline(&doc);
+    assert_empty(selected(&doc));
+    assert_empty(topics(&doc));
+}
+
+#[test]
 fn readme_route_examples_succeed() {
     let task_repo = run(&["route", "--task", "write a proc macro", "--repo", "."]);
     assert_eq!(task_repo.exit_code, 0, "stderr: {}", stderr(&task_repo));

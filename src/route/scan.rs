@@ -52,7 +52,9 @@ pub(super) fn scan(files: &[PathBuf], repo: Option<&Path>) -> Result<ScanResult,
             }
             FileKind::RustSource => {
                 let text = read_file(path)?;
-                state.signals.merge(signals::source_signals(&text));
+                state
+                    .signals
+                    .merge(signals::source_signals(&text, is_in_package_tests(path)));
                 if is_in_tests_directory(path) {
                     state.signals.insert(Signal::TestsDirectory);
                 }
@@ -177,6 +179,21 @@ fn is_in_tests_directory(path: &Path) -> bool {
         .is_some_and(|name| name == "tests")
 }
 
+/// Determine whether a Rust file is under the owning package's `tests/` tree.
+///
+/// The nearest Cargo.toml defines the package boundary. A directory named
+/// `src/tests` is not an integration-test directory, and a nested package
+/// inside `tests/` has its own boundary.
+fn is_in_package_tests(path: &Path) -> bool {
+    let path = path_key(path);
+    path.ancestors()
+        .skip(1)
+        .find(|dir| has_file(&dir.join("Cargo.toml")))
+        .and_then(|dir| path.strip_prefix(dir).ok())
+        .and_then(|relative| relative.components().next())
+        .is_some_and(|component| component.as_os_str() == "tests")
+}
+
 /// Collect signals from a repository walk.
 ///
 /// A root that holds a `Cargo.toml` reads it first and skips the files of
@@ -289,7 +306,9 @@ fn scan_file(path: &Path, size: u64, state: &mut ScanState) {
                 return;
             };
             state.rs_files += 1;
-            state.signals.merge(signals::source_signals(&text));
+            state
+                .signals
+                .merge(signals::source_signals(&text, is_in_package_tests(path)));
         }
         FileKind::Other => {}
     }

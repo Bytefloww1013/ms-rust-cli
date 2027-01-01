@@ -2234,3 +2234,35 @@ fn repo_walk_caps_rs_files_at_2000_and_warns_on_stderr() {
     assert_empty(selected(&doc));
     assert_empty(topics(&doc));
 }
+
+#[test]
+fn test_only_panics_do_not_select_panic_guidelines() {
+    let dir = TestDir::new("test-only-panic");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"testing\"\nversion = \"0.1.0\"\n",
+    );
+    let source = dir.write(
+        "src/lib.rs",
+        "pub fn f() {} #[cfg(test)] mod tests { #[test] fn t() { Some(1).unwrap(); } }",
+    );
+    dir.write(
+        "tests/integration.rs",
+        "fn helper() { unsafe { x.unwrap(); } }",
+    );
+    dir.write("tests/common/mod.rs", "fn helper() { panic!(); }");
+    for output in [
+        run(&["route", "--file", path_arg(&source), "--json"]),
+        run(&["route", "--repo", path_arg(&dir.path), "--json"]),
+    ] {
+        let doc = json_doc(&output);
+        let ids = ids(selected(&doc));
+        assert!(ids.contains(&"M-INTEGRATION-TESTS"));
+        assert!(!ids.iter().any(|id| id.starts_with("M-PANIC-")), "{ids:?}");
+    }
+    let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert!(ids(selected(&json_doc(&output))).contains(&"M-UNSAFE"));
+    dir.write("src/tests/mixed.rs", "fn f() { x.unwrap(); }");
+    let output = run(&["route", "--repo", path_arg(&dir.path), "--json"]);
+    assert!(ids(selected(&json_doc(&output))).contains(&"M-PANIC-ON-BUG"));
+}

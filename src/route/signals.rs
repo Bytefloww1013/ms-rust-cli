@@ -230,9 +230,9 @@ pub(crate) static RULES: &[Rule] = &[
 ///
 /// Comments, literals, and lifetimes never count as code. The source is lexed
 /// once into tokens, and every source signal is matched over that token stream.
-pub(crate) fn source_signals(text: &str) -> SignalSet {
+pub(crate) fn source_signals(text: &str, test_file: bool) -> SignalSet {
     let tokens: Vec<Token<'_>> = TokenIter::new(text).collect();
-    match_signals(&tokens)
+    match_signals(&tokens, test_file)
 }
 
 /// One Rust token that source signal matching can observe.
@@ -519,20 +519,36 @@ fn is_ident_char(ch: char) -> bool {
 }
 
 /// Match all seven source signals over one token stream.
-fn match_signals(tokens: &[Token<'_>]) -> SignalSet {
+fn match_signals(tokens: &[Token<'_>], test_file: bool) -> SignalSet {
     let mut found = SignalSet::default();
     let mut repr = ReprScanner::default();
+    let mut test_end = 0;
     for (index, token) in tokens.iter().copied().enumerate() {
         if repr.observe(tokens, index, token) {
             found.insert(Signal::Ffi);
         }
-        match_signal_at(tokens, index, token, &mut found);
+        if !test_file && index >= test_end && is_test_attribute(&tokens[index..]) {
+            test_end = index + test_item_len(&tokens[index..]);
+        }
+        match_signal_at(
+            tokens,
+            index,
+            token,
+            test_file || index < test_end,
+            &mut found,
+        );
     }
     found
 }
 
 /// Match the signals that start at `tokens[index]`.
-fn match_signal_at(tokens: &[Token<'_>], index: usize, token: Token<'_>, found: &mut SignalSet) {
+fn match_signal_at(
+    tokens: &[Token<'_>],
+    index: usize,
+    token: Token<'_>,
+    test_code: bool,
+    found: &mut SignalSet,
+) {
     let next = tokens.get(index + 1).copied();
     match token {
         Token::Ident("unsafe") => {
@@ -564,12 +580,12 @@ fn match_signal_at(tokens: &[Token<'_>], index: usize, token: Token<'_>, found: 
                 found.insert(Signal::Async);
             }
         }
-        Token::Ident("panic") => {
+        Token::Ident("panic") if !test_code => {
             if matches!(next, Some(Token::Punct('!'))) {
                 found.insert(Signal::Panic);
             }
         }
-        Token::Ident("unwrap" | "expect") => {
+        Token::Ident("unwrap" | "expect") if !test_code => {
             if matches!(next, Some(Token::Punct('('))) {
                 found.insert(Signal::Panic);
             }
@@ -612,6 +628,68 @@ fn is_test_attribute(tokens: &[Token<'_>]) -> bool {
             ..
         ]
     )
+}
+
+/// Count tokens through an attributed item, including an unfinished item.
+///
+/// This is deliberately a delimiter scan, not a Rust parser. Attribute lists,
+/// parameter lists, bracketed types and const generic blocks cannot end an
+/// item; ordinary item bodies end at their closing brace. Items such as
+/// constants and imports instead end at their top-level semicolon.
+fn test_item_len(tokens: &[Token<'_>]) -> usize {
+    let mut delimiters = Vec::new();
+    let mut angles = 0_usize;
+    let mut body = false;
+    let mut semicolon_item = false;
+    let mut initializer = false;
+    for (index, token) in tokens.iter().copied().enumerate() {
+        if delimiters.is_empty() && angles == 0 && !initializer {
+            match token {
+                Token::Ident("static" | "type" | "use" | "let") => semicolon_item = true,
+                Token::Ident("const") => {
+                    // `const fn` (possibly with qualifiers) has a body, unlike a constant.
+                    semicolon_item = !tokens[index + 1..]
+                        .iter()
+                        .find(|token| {
+                            !matches!(
+                                token,
+                                Token::Ident("unsafe" | "async" | "extern") | Token::StringLit(_)
+                            )
+                        })
+                        .is_some_and(|token| *token == Token::Ident("fn"));
+                }
+                Token::Punct('=') if semicolon_item => initializer = true,
+                _ => {}
+            }
+        }
+        match token {
+            Token::Punct(';') if delimiters.is_empty() => return index + 1,
+            Token::Punct('<') if delimiters.is_empty() && !initializer => angles += 1,
+            Token::Punct('>') if delimiters.is_empty() && !initializer => {
+                if index == 0 || tokens[index - 1] != Token::Punct('-') {
+                    angles = angles.saturating_sub(1);
+                }
+            }
+            Token::Punct(open @ ('(' | '[' | '{')) => {
+                if open == '{' && delimiters.is_empty() && angles == 0 && !semicolon_item {
+                    body = true;
+                }
+                delimiters.push(match open {
+                    '(' => ')',
+                    '[' => ']',
+                    _ => '}',
+                });
+            }
+            Token::Punct(close @ (')' | ']' | '}')) if delimiters.last() == Some(&close) => {
+                delimiters.pop();
+                if body && delimiters.is_empty() {
+                    return index + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
 }
 
 /// State of open parentheses while looking for a `repr(...)` list naming `C`.
@@ -707,7 +785,7 @@ mod tests {
 
     /// Return every source signal in enum order for test assertions.
     fn source_signals(text: &str) -> Vec<Signal> {
-        detect_source_signals(text).iter().collect()
+        detect_source_signals(text, false).iter().collect()
     }
 
     /// No signal at all.
@@ -953,6 +1031,41 @@ mod tests {
             );
         }
         assert_eq!(source_signals("fn works() {}"), NONE);
+    }
+
+    #[test]
+    fn ignores_panics_in_test_items_only() {
+        for code in [
+            "#[cfg(test)] mod tests { fn t() { Some(1).unwrap(); } }",
+            "#[test] fn t() { panic!(); }",
+            "#[test] #[should_panic] fn t() { x.expect(\"message\"); }",
+            "#[cfg(test)] mod tests { fn t() { panic!();",
+            "#[cfg(test)] const N: u8 = { 1 } + x.unwrap();",
+            "#[cfg(test)] fn t<const N: usize = { 1 }>() { x.unwrap(); }",
+            "#[cfg(test)] mod tests { fn helper() { x.unwrap(); } } fn f() {}",
+        ] {
+            assert_eq!(
+                source_signals(code),
+                [Signal::TestAttribute],
+                "code: {code:?}"
+            );
+        }
+        for code in [
+            "fn f() { x.unwrap(); } #[test] fn t() { panic!(); }",
+            "#[test] fn t() { panic!(); } fn f() { x.unwrap(); }",
+            "#[cfg(test)] mod tests; fn f() { panic!(); }",
+            "#[cfg(test)] const N: u8 = { 1 }; fn f() { x.unwrap(); }",
+        ] {
+            assert_eq!(
+                source_signals(code),
+                [Signal::Panic, Signal::TestAttribute],
+                "code: {code:?}"
+            );
+        }
+        assert_eq!(
+            source_signals("#[test] fn t() { unsafe { x.unwrap(); } }"),
+            [Signal::UnsafeCode, Signal::TestAttribute]
+        );
     }
 
     #[test]
